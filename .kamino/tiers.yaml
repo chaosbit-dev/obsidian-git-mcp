@@ -1,0 +1,15 @@
+# This repository's tier map (KAMINO-FLOW-TIER-001, -003). The merge controller and `kamino merge-check`
+# read it from `main` only. The first pattern a path matches decides its tier; a path no pattern names is tier 1.
+version: 1
+patterns:
+  # Image build inputs. build-push.yml pushes ghcr.io/chaosbit-dev/obsidian-git-mcp with GITHUB_TOKEN, signs it,
+  # and Flux image automation in gonk-infra deploys it to the live vault MCP, so every file that steers that
+  # build stays tier 2. Keep these above any narrower pattern: the first match decides.
+  - {pattern: "Dockerfile", tier: 2}
+  - {pattern: ".dockerignore", tier: 2}
+  - {pattern: "pyproject.toml", tier: 2} # build backend + dependency pins
+  - {pattern: "uv.lock", tier: 2}
+  - {pattern: ".github/**", tier: 2} # build-push, CI gate, Pages deploy
+  # Warranty ceiling (kamino#481): every other path is tier 2, so the merge controller merges only tier 0 on
+  # its own. Remove this entry after the warranty, not the file: the pins above must outlive it.
+  - {pattern: "**", tier: 2}
