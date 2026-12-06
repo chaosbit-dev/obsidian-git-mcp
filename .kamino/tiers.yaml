@@ -10,6 +10,33 @@ patterns:
   - {pattern: "pyproject.toml", tier: 2} # build backend + dependency pins
   - {pattern: "uv.lock", tier: 2}
   - {pattern: ".github/**", tier: 2} # build-push, CI gate, Pages deploy
-  # Warranty ceiling (kamino#481): every other path is tier 2, so the merge controller merges only tier 0 on
-  # its own. Remove this entry after the warranty, not the file: the pins above must outlive it.
-  - {pattern: "**", tier: 2}
+  # Credentials and identity of the live vault MCP.
+  - {pattern: "src/obsidian_git_mcp/access.py", tier: 2} # Access JWT validation, host check, caller identity
+  - {pattern: "src/obsidian_git_mcp/github_app.py", tier: 2} # GitHub App installation tokens, in memory only
+  - {pattern: "src/obsidian_git_mcp/git.py", tier: 2} # in-memory credential helper, token scrubbing
+  # Guards on what the MCP may read or write.
+  - {pattern: "src/obsidian_git_mcp/refusal_lists.py", tier: 2} # the refusal guards and pinned paths
+  - {pattern: "src/obsidian_git_mcp/refusal_sources.py", tier: 2} # where the refusal lists are loaded from
+  - {pattern: "src/obsidian_git_mcp/names.py", tier: 2} # refuses `..` and absolute paths
+  # Configuration and the tool surface.
+  - {pattern: "src/obsidian_git_mcp/settings_env.py", tier: 2} # environment configuration
+  - {pattern: "src/obsidian_git_mcp/config.py", tier: 2} # identities and modes
+  - {pattern: "src/obsidian_git_mcp/service.py", tier: 2} # write rules and audit
+  - {pattern: "src/obsidian_git_mcp/server.py", tier: 2} # tools offered per caller mode
+  - {pattern: "src/obsidian_git_mcp/ports.py", tier: 2} # the token and refusal interfaces
+  # Tests that guard the modules above.
+  - {pattern: "tests/conftest.py", tier: 2} # shared fixtures for every guard test
+  - {pattern: "tests/test_access.py", tier: 2} # guards access.py: Access JWT, host check, identity
+  - {pattern: "tests/test_audit.py", tier: 2} # guards service.py: the audit trail
+  - {pattern: "tests/test_clone.py", tier: 2} # guards git.py: clone and in-memory credentials
+  - {pattern: "tests/test_deploy.py", tier: 2} # static checks on CI and the image definition
+  - {pattern: "tests/test_errors.py", tier: 2} # failure codes: a refusal never passes as an empty result
+  - {pattern: "tests/test_file_refusal_source.py", tier: 2} # guards refusal_sources.py: local file sources
+  - {pattern: "tests/test_github_app.py", tier: 2} # guards github_app.py: installation tokens
+  - {pattern: "tests/test_names.py", tier: 2} # guards names.py: refuses .. and absolute paths
+  - {pattern: "tests/test_refusal_sources.py", tier: 2} # guards refusal_sources.py: list loading
+  - {pattern: "tests/test_refusals.py", tier: 2} # guards refusal_lists.py: the refusal guards
+  - {pattern: "tests/test_settings_env.py", tier: 2} # guards settings_env.py: configuration
+  - {pattern: "tests/test_tools.py", tier: 2} # guards server.py: tools per caller mode
+  - {pattern: "tests/test_write.py", tier: 2} # guards service.py: the write rules
+  - {pattern: "tests/test_yaml_list_source.py", tier: 2} # guards refusal_sources.py: yaml-list extraction
