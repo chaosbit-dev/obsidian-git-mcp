@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import shutil
 import threading
 import time
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from obsidian_git_mcp import frontmatter, links, refusal_lists, sections
 from obsidian_git_mcp.errors import StartupError, VaultError
-from obsidian_git_mcp.git import GitError, Repo, TreeEntry, run
+from obsidian_git_mcp.git import CALLER_TRAILER, GitError, LogEntry, Repo, TreeEntry, run
 from obsidian_git_mcp.names import (
     Index,
     check_linkable,
@@ -45,9 +46,11 @@ audit_log = logging.getLogger(AUDIT_LOGGER)
 
 # Every commit carries the caller as author and the server (the GitHub App) as committer.
 COMMITTER = ("obsidian-git-mcp", "obsidian-git-mcp@users.noreply.github.com")
-CALLER_TRAILER = "Vault-Caller"
 SEARCH_CAP = 100
 LIST_CAP = 500
+HISTORY_DEFAULT = 50
+HISTORY_CAP = 200
+_VERB_SUBJECT = re.compile(r"vault: (\S+) ")
 _PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first", "stale info")
 _VERBS = {
     "create_note": "create",
@@ -440,6 +443,111 @@ class VaultService:
             return result, returned, len(returned), None
 
         return self._call(caller, "list_notes", body)
+
+    # @spec VAULT-HIST-001, VAULT-HIST-003, VAULT-HIST-004, VAULT-HIST-005, VAULT-HIST-006
+    # @spec VAULT-CLONE-004
+    def recent_changes(
+        self,
+        caller: Identity,
+        since: datetime.datetime | None = None,
+        caller_filter: str | None = None,
+        folder: str | None = None,
+        limit: int = HISTORY_DEFAULT,
+        page: int = 1,
+    ) -> Result:
+        """`{"changes": [{commit, time, caller, verb, paths, stat}], "total", "page", "commit"}`.
+
+        Never logs `since`, the caller filter or `folder` (VAULT-HIST-006).
+        """
+
+        def body() -> _Outcome:
+            with self._lock:
+                self._sync(write=False)
+                head = self.repo.head()
+                log_entries = self.repo.log_entries()
+            entries = self._history(log_entries, since, caller_filter, folder)
+            return self._history_result(entries, limit, page, head)
+
+        return self._call(caller, "recent_changes", body)
+
+    # @spec VAULT-HIST-002, VAULT-HIST-003, VAULT-HIST-004, VAULT-HIST-005, VAULT-HIST-006
+    # @spec VAULT-NAME-001, VAULT-NAME-002, VAULT-NAME-003, VAULT-NAME-004, VAULT-CLONE-004
+    def note_history(
+        self, caller: Identity, note: str, limit: int = HISTORY_DEFAULT, page: int = 1
+    ) -> Result:
+        """`{"path", "changes": [...as recent_changes], "total", "page", "commit"}`."""
+
+        def body() -> _Outcome:
+            with self._lock:
+                snap = self._read()
+                path = resolve_or_fail(snap.index, note)
+                log_entries = self.repo.log_entries(snap.repo_path(path))
+            entries = self._history(log_entries, None, None, None)
+            result, paths, count, commit = self._history_result(entries, limit, page, snap.commit)
+            result["path"] = _clean(path)
+            return result, paths, count, commit
+
+        return self._call(caller, "note_history", body)
+
+    def _history(
+        self,
+        log_entries: list[LogEntry],
+        since: datetime.datetime | None,
+        who: str | None,
+        folder: str | None,
+    ) -> list[dict[str, Any]]:
+        """The history entries of the commits that changed a visible note, newest first."""
+        prefix = self._prefix()
+        folder = (folder or "").strip("/")
+        floor = None
+        if since is not None:
+            floor = (since if since.tzinfo else since.replace(tzinfo=datetime.UTC)).timestamp()
+        found: list[dict[str, Any]] = []
+        for entry in log_entries:
+            if floor is not None and entry.time < floor:
+                continue
+            by = entry.trailer_caller or entry.author_email
+            if who is not None and by.casefold() != who.casefold():
+                continue
+            paths: list[str] = []
+            stat: dict[str, dict[str, int | None]] = {}
+            for change in entry.changes:
+                if not change.path.startswith(prefix):
+                    continue
+                path = change.path[len(prefix) :]
+                if not is_note_path(path) or is_hidden(path) or not under(path, folder):
+                    continue
+                paths.append(_clean(path))
+                stat[_clean(path)] = {"added": change.added, "deleted": change.deleted}
+            if not paths:
+                continue
+            verb = _VERB_SUBJECT.match(entry.subject)
+            found.append(
+                {
+                    "commit": entry.commit,
+                    "time": datetime.datetime.fromtimestamp(entry.time, datetime.UTC).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "caller": _clean(by),
+                    "verb": verb.group(1) if verb else None,
+                    "paths": paths,
+                    "stat": stat,
+                }
+            )
+        return found
+
+    def _history_result(
+        self, entries: list[dict[str, Any]], limit: int, page: int, head: str
+    ) -> _Outcome:
+        shown = _page(entries, limit, page, HISTORY_CAP)
+        result = {
+            "changes": shown,
+            "total": len(entries),
+            "page": max(1, int(page)),
+            "commit": head,
+        }
+        returned = list(dict.fromkeys(p for e in shown for p in e["paths"]))
+        return result, returned, len(shown), None
 
     def _candidates(self, snap: Snapshot, folder: str | None, fields: Fields | None) -> list[str]:
         folder = (folder or "").strip("/")

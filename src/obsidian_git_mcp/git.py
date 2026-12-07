@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 TOKEN_ENV = "OBSIDIAN_GIT_MCP_TOKEN"
+CALLER_TRAILER = "Vault-Caller"
 
 # Settings every git call runs with. The helper list is reset first so no system or user helper
 # (osxkeychain, store) ever sees, or saves, a token.
@@ -55,6 +56,24 @@ class TreeEntry:
     @property
     def is_file(self) -> bool:
         return self.kind == "blob" and self.mode in ("100644", "100755")
+
+
+@dataclass(frozen=True)
+class PathChange:
+    path: str  # repository-relative
+    added: int | None  # None for a binary file
+    deleted: int | None
+    renamed_from: str | None = None
+
+
+@dataclass(frozen=True)
+class LogEntry:
+    commit: str
+    time: int  # committer time, seconds since the epoch
+    author_email: str
+    trailer_caller: str | None
+    subject: str
+    changes: tuple[PathChange, ...]
 
 
 # @spec VAULT-ID-006
@@ -170,6 +189,62 @@ class Repo:
                 if path and path not in times:
                     times[path] = when
         return times
+
+    def log_entries(self, path: str | None = None) -> list[LogEntry]:
+        """Every commit on HEAD, newest first, with its changed paths and their diff stat.
+
+        With `path`, only the commits that touched it, following it across renames. Fields are
+        delimited by control bytes and the stat by NUL (`-z`), never by splitting on message text.
+        """
+        trailers = f"%(trailers:key={CALLER_TRAILER},valueonly)"
+        fmt = f"--format=%x01%H%x02%ct%x02%ae%x02%s%x02{trailers}%x02"
+        args = ["log", fmt, "--numstat", "-z"]
+        args += ["--follow", "HEAD", "--", path] if path else ["--no-renames", "HEAD"]
+        out = self.git(*args)
+        entries: list[LogEntry] = []
+        for chunk in out.split(b"\x01"):
+            fields = chunk.split(b"\x02", 5)
+            if len(fields) < 6:
+                continue
+            commit, stamp, email, subject, trailer, stat = (
+                f.decode("utf-8", "surrogateescape") for f in fields
+            )
+            # `stat` opens with the NUL and newline that end the header.
+            tokens = stat.removeprefix("\0\n").split("\0")
+            changes: list[PathChange] = []
+            i = 0
+            while i < len(tokens):
+                added, _, rest = tokens[i].partition("\t")
+                deleted, _, name = rest.partition("\t")
+                if not rest:
+                    i += 1
+                    continue
+                renamed_from = None
+                if not name and i + 2 < len(tokens):  # a rename: old and new path follow
+                    renamed_from, name = tokens[i + 1], tokens[i + 2]
+                    i += 2
+                i += 1
+                if name:
+                    changes.append(
+                        PathChange(
+                            name,
+                            int(added) if added.isdigit() else None,
+                            int(deleted) if deleted.isdigit() else None,
+                            renamed_from,
+                        )
+                    )
+            callers = [line.strip() for line in trailer.splitlines() if line.strip()]
+            entries.append(
+                LogEntry(
+                    commit,
+                    int(stamp),
+                    email,
+                    callers[0] if callers else None,
+                    subject,
+                    tuple(changes),
+                )
+            )
+        return entries
 
     # writing ---------------------------------------------------------------------------------
     def hash_blob(self, data: bytes) -> str:
