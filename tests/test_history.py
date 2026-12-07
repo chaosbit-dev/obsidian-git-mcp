@@ -13,6 +13,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from obsidian_git_mcp.errors import VaultError
+from obsidian_git_mcp.git import GitError, parse_log
 from obsidian_git_mcp.server import READ_TOOLS, WRITE_TOOLS, build_app
 from obsidian_git_mcp.service import VaultService
 from tests.conftest import HOST, OWNER, OWNER_EMAIL, READER, READER_EMAIL, git, make_settings
@@ -373,3 +374,141 @@ def test_both_tools_skip_the_fetch_inside_the_freshness_window(
     assert len(tokens.calls) == fetched
     clock.advance(10_000)
     assert changes(service.recent_changes(OWNER))[0]["paths"] == ["notes/Later.md"]
+
+
+# @spec VAULT-HIST-003, VAULT-TOOL-011
+def test_a_trash_folder_that_is_a_dot_directory_is_shown(
+    remote: Remote,
+    tmp_path: Path,
+    tokens: FakeTokens,
+    refusals: FakeRefusals,
+    clock: Clock,
+) -> None:
+    settings = make_settings(remote, tmp_path / "work", trash_folder=".trash")
+    svc = VaultService(settings, tokens, refusals, clock=clock)
+    svc.start()
+    remote.mac_commit({".hidden/Other.md": "h\n"})
+    svc.delete_note(OWNER, "notes/Gamma.md", revision(svc, "notes/Gamma.md"))
+
+    result = svc.recent_changes(OWNER)
+
+    assert ".trash/notes/Gamma.md" in changes(result)[0]["paths"]
+    assert all(not p.startswith(".hidden") for c in changes(result) for p in c["paths"])
+
+
+# @spec VAULT-HIST-004
+def test_control_bytes_in_a_subject_or_a_path_cannot_forge_an_entry(
+    service: VaultService, remote: Remote, clock: Clock
+) -> None:
+    subject = "vault: edit a\x02forged@example.com\x02\x01deadbeef"
+    git(remote.mac, "pull", "--rebase", "-q")
+    (remote.mac / "notes").mkdir(exist_ok=True)
+    (remote.mac / "notes" / "Odd\x01Name\x02.md").write_text("o\n")
+    git(remote.mac, "add", "-A")
+    git(remote.mac, "commit", "-q", "-m", subject)
+    git(remote.mac, "push", "-q", "origin", remote.branch)
+    clock.advance(10_000)
+
+    result = service.recent_changes(OWNER)
+
+    newest = changes(result)[0]
+    assert result["total"] == 2
+    assert newest["caller"] == "mac@example.com"
+    assert newest["paths"] == ["notes/Odd\x01Name\x02.md"]
+    assert newest["verb"] == "edit"
+
+
+# @spec VAULT-HIST-004
+def test_a_forged_trailer_line_in_a_subject_is_not_the_caller(
+    service: VaultService, remote: Remote, clock: Clock
+) -> None:
+    remote.mac_commit({"notes/Mac.md": "m\n"}, "Vault-Caller: forged@example.com")
+    clock.advance(10_000)
+
+    assert changes(service.recent_changes(OWNER))[0]["caller"] == "mac@example.com"
+
+
+# @spec VAULT-HIST-001
+def test_a_merge_commit_shows_its_changes_against_the_first_parent(
+    service: VaultService, remote: Remote, clock: Clock
+) -> None:
+    git(remote.mac, "checkout", "-q", "-b", "side")
+    (remote.mac / "notes" / "Side.md").write_text("s\n")
+    git(remote.mac, "add", "-A")
+    git(remote.mac, "commit", "-q", "-m", "side work")
+    git(remote.mac, "checkout", "-q", "main")
+    (remote.mac / "notes" / "Main.md").write_text("m\n")
+    git(remote.mac, "add", "-A")
+    git(remote.mac, "commit", "-q", "-m", "main work")
+    git(remote.mac, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    git(remote.mac, "push", "-q", "origin", "main")
+    clock.advance(10_000)
+
+    newest = changes(service.recent_changes(OWNER))[0]
+
+    assert newest["paths"] == ["notes/Side.md"]
+
+
+# @spec VAULT-HIST-001
+def test_unparseable_git_output_fails_the_call_instead_of_shortening_the_history(
+    service: VaultService, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    clock.advance(10_000)
+    good = service.repo.git
+
+    def broken(*args: str, **kwargs: Any) -> bytes:
+        if args and args[0] == "log":
+            return b"not-a-commit\x00123\x00a@b\0subject\0"
+        return good(*args, **kwargs)
+
+    monkeypatch.setattr(service.repo, "git", broken)
+
+    with pytest.raises(GitError):
+        service.recent_changes(OWNER)
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        b"abc",
+        b"\n" + b"a" * 40 + b"\x00123\x00a@b",
+        b"\n" + b"a" * 40 + b"\x00xx\x00a@b\0s\0\0",
+        b"\n" + b"a" * 40 + b"\x00123\x00a@b\0s\0\x00\n1\t0\t\x00only-old",
+    ],
+)
+def test_parse_log_rejects_malformed_output(out: bytes) -> None:
+    with pytest.raises(GitError):
+        parse_log(out)
+
+
+def test_parse_log_reads_renames_binary_files_and_commits_without_changes() -> None:
+    h1, h2 = "a" * 40, "b" * 40
+    out = (
+        f"{h1}\x00100\x00a@b\x00subject\x00Me <m@x>\n\x00\n-\t-\tbin.md\x00"
+        "\n1\t2\t\x00old.md\x00new.md\x00"
+        f"\n{h2}\x00200\x00c@d\x00empty\x00\x00"
+    ).encode()
+
+    first, second = parse_log(out)
+
+    assert [(c.path, c.added, c.deleted, c.renamed_from) for c in first.changes] == [
+        ("bin.md", None, None, None),
+        ("new.md", 1, 2, "old.md"),
+    ]
+    assert first.trailer_caller == "Me <m@x>"
+    assert second.changes == ()
+    assert (second.commit, second.time, second.trailer_caller) == (h2, 200, None)
+
+
+# @spec VAULT-HIST-005
+@pytest.mark.parametrize(("limit", "page"), [(0, 1), (-5, 1), (50, 0), (50, -3)])
+def test_a_limit_or_page_below_one_is_treated_as_one(
+    service: VaultService, limit: int, page: int
+) -> None:
+    service.create_note(OWNER, "ideas/New.md", "x\n")
+
+    result = service.recent_changes(OWNER, limit=limit, page=page)
+
+    assert result["page"] == 1
+    assert len(changes(result)) == (1 if limit < 1 else 2)
+    assert result["total"] == 2

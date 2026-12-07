@@ -9,6 +9,7 @@ git's own error text is scrubbed of the token before it goes anywhere (VAULT-ID-
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -74,6 +75,72 @@ class LogEntry:
     trailer_caller: str | None
     subject: str
     changes: tuple[PathChange, ...]
+
+
+_STAT = re.compile(r"(\d+|-)\t(\d+|-)\t")
+_HASH = re.compile(r"[0-9a-f]{40,64}")
+
+
+def _malformed(why: str) -> GitError:
+    return GitError(["log"], 0, f"unparseable git log output: {why}")
+
+
+def parse_log(out: bytes) -> list[LogEntry]:
+    """Parse `log_entries`' output: NUL-separated tokens in a fixed grammar.
+
+    git writes no NUL inside a subject, trailer or path, so the tokens cannot be forged by
+    their text: a header is exactly five tokens, and the stat tokens after it are read by
+    position (a rename's two paths follow its empty-path stat token).
+    """
+    tokens = [t.decode("utf-8", "surrogateescape") for t in out.split(b"\0")]
+    entries: list[LogEntry] = []
+    i = 0
+    while i < len(tokens):
+        if not tokens[i].strip("\n"):
+            i += 1
+            continue
+        if i + 5 > len(tokens):
+            raise _malformed("a header is cut short")
+        commit, stamp, email, subject, trailer = tokens[i : i + 5]
+        commit = commit.lstrip("\n")
+        if not _HASH.fullmatch(commit) or not stamp.isdigit():
+            raise _malformed("a header does not start with a commit id and time")
+        i += 5
+        changes: list[PathChange] = []
+        while i < len(tokens):
+            token = tokens[i].lstrip("\n")
+            found = _STAT.match(token)
+            if found is None:
+                break
+            i += 1
+            name = token[found.end() :]
+            renamed_from = None
+            if not name:  # a rename: old and new path follow
+                if i + 2 > len(tokens):
+                    raise _malformed("a rename is cut short")
+                renamed_from, name = tokens[i], tokens[i + 1]
+                i += 2
+            added, deleted = found.group(1), found.group(2)
+            changes.append(
+                PathChange(
+                    name,
+                    int(added) if added.isdigit() else None,
+                    int(deleted) if deleted.isdigit() else None,
+                    renamed_from,
+                )
+            )
+        callers = [line.strip() for line in trailer.splitlines() if line.strip()]
+        entries.append(
+            LogEntry(
+                commit,
+                int(stamp),
+                email,
+                callers[0] if callers else None,
+                subject,
+                tuple(changes),
+            )
+        )
+    return entries
 
 
 # @spec VAULT-ID-006
@@ -190,61 +257,18 @@ class Repo:
                     times[path] = when
         return times
 
-    def log_entries(self, path: str | None = None) -> list[LogEntry]:
-        """Every commit on HEAD, newest first, with its changed paths and their diff stat.
+    def log_entries(self, path: str | None = None, rev: str = "HEAD") -> list[LogEntry]:
+        """Every commit reachable from `rev`, newest first, with its changed paths and stat.
 
-        With `path`, only the commits that touched it, following it across renames. Fields are
-        delimited by control bytes and the stat by NUL (`-z`), never by splitting on message text.
+        With `path`, only the commits that touched it, following it across renames. A merge
+        shows its changes against its first parent. Raises GitError if git's output does not
+        parse, rather than returning a shorter history.
         """
         trailers = f"%(trailers:key={CALLER_TRAILER},valueonly)"
-        fmt = f"--format=%x01%H%x02%ct%x02%ae%x02%s%x02{trailers}%x02"
-        args = ["log", fmt, "--numstat", "-z"]
-        args += ["--follow", "HEAD", "--", path] if path else ["--no-renames", "HEAD"]
-        out = self.git(*args)
-        entries: list[LogEntry] = []
-        for chunk in out.split(b"\x01"):
-            fields = chunk.split(b"\x02", 5)
-            if len(fields) < 6:
-                continue
-            commit, stamp, email, subject, trailer, stat = (
-                f.decode("utf-8", "surrogateescape") for f in fields
-            )
-            # `stat` opens with the NUL and newline that end the header.
-            tokens = stat.removeprefix("\0\n").split("\0")
-            changes: list[PathChange] = []
-            i = 0
-            while i < len(tokens):
-                added, _, rest = tokens[i].partition("\t")
-                deleted, _, name = rest.partition("\t")
-                if not rest:
-                    i += 1
-                    continue
-                renamed_from = None
-                if not name and i + 2 < len(tokens):  # a rename: old and new path follow
-                    renamed_from, name = tokens[i + 1], tokens[i + 2]
-                    i += 2
-                i += 1
-                if name:
-                    changes.append(
-                        PathChange(
-                            name,
-                            int(added) if added.isdigit() else None,
-                            int(deleted) if deleted.isdigit() else None,
-                            renamed_from,
-                        )
-                    )
-            callers = [line.strip() for line in trailer.splitlines() if line.strip()]
-            entries.append(
-                LogEntry(
-                    commit,
-                    int(stamp),
-                    email,
-                    callers[0] if callers else None,
-                    subject,
-                    tuple(changes),
-                )
-            )
-        return entries
+        fmt = f"--format=%H%x00%ct%x00%ae%x00%s%x00{trailers}"
+        args = ["log", fmt, "--numstat", "-z", "--diff-merges=first-parent"]
+        args += ["--follow", rev, "--", path] if path else ["--no-renames", rev]
+        return parse_log(self.git(*args))
 
     # writing ---------------------------------------------------------------------------------
     def hash_blob(self, data: bytes) -> str:

@@ -464,7 +464,9 @@ class VaultService:
             with self._lock:
                 self._sync(write=False)
                 head = self.repo.head()
-                log_entries = self.repo.log_entries()
+            # The commits are immutable: reading them needs no lock, so a long history does
+            # not hold up the writes.
+            log_entries = self.repo.log_entries(rev=head)
             entries = self._history(log_entries, since, caller_filter, folder)
             return self._history_result(entries, limit, page, head)
 
@@ -481,7 +483,7 @@ class VaultService:
             with self._lock:
                 snap = self._read()
                 path = resolve_or_fail(snap.index, note)
-                log_entries = self.repo.log_entries(snap.repo_path(path))
+            log_entries = self.repo.log_entries(snap.repo_path(path), rev=snap.commit)
             entries = self._history(log_entries, None, None, None)
             result, paths, count, commit = self._history_result(entries, limit, page, snap.commit)
             result["path"] = _clean(path)
@@ -498,6 +500,7 @@ class VaultService:
     ) -> list[dict[str, Any]]:
         """The history entries of the commits that changed a visible note, newest first."""
         prefix = self._prefix()
+        trash = self.settings.trash_folder.strip("/")
         folder = (folder or "").strip("/")
         floor = None
         if since is not None:
@@ -515,7 +518,10 @@ class VaultService:
                 if not change.path.startswith(prefix):
                     continue
                 path = change.path[len(prefix) :]
-                if not is_note_path(path) or is_hidden(path) or not under(path, folder):
+                if not is_note_path(path) or not under(path, folder):
+                    continue
+                # The trash is shown even when it is a dot-directory (VAULT-HIST-003).
+                if is_hidden(path) and not (trash and under(path, trash)):
                     continue
                 paths.append(_clean(path))
                 stat[_clean(path)] = {"added": change.added, "deleted": change.deleted}
