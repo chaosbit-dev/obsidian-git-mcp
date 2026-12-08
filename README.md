@@ -9,3 +9,14 @@
 An MCP server that reads and edits an Obsidian vault kept in git, from any MCP client, behaving like Obsidian: moves and renames keep links working, deletes go to a trash folder, and every change is one commit.
 
 Status: under construction.
+
+
+## Tools
+
+Read tools, offered to every caller:
+
+- `search_notes`, `read_note`, `list_notes`: find and read notes.
+- `recent_changes(since?, caller?, folder?, limit=50, page=1)`: the commits that changed notes, newest first. Each entry has the commit id, UTC time, caller, verb (null for a commit not made by this server), paths and a per-path diff stat; never a body or a diff. Returns `total` and `page`; `limit` is capped at 200.
+- `note_history(note, limit=50, page=1)`: the same entries for the commits that touched one note (resolved as `read_note` does), following renames.
+
+Write tools, offered to callers of mode `write`: `create_note`, `append_to_note`, `edit_note`, `move_note`, `delete_note` and, when an archive folder is configured, `archive_note`.

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from obsidian_git_mcp.config import Mode, Settings
     from obsidian_git_mcp.service import Result, VaultService
 
-READ_TOOLS = ("search_notes", "read_note", "list_notes")
+READ_TOOLS = ("search_notes", "read_note", "list_notes", "recent_changes", "note_history")
 WRITE_TOOLS = ("create_note", "append_to_note", "edit_note", "move_note", "delete_note")
 ARCHIVE_TOOL = "archive_note"
 UNKNOWN_TOOL = "(unknown)"
@@ -298,6 +298,56 @@ def build_app(
             lambda who: service.list_notes(
                 who, folder=folder, fields=fields, limit=limit, page=page
             ),
+        )
+
+    # @spec VAULT-HIST-001, VAULT-HIST-005
+    @mcp.tool(
+        name="recent_changes",
+        title="Recent changes",
+        annotations=READ_ONLY,
+        description=(
+            "The commits that changed notes, newest first, optionally since a date or time "
+            "(ISO 8601, UTC unless it says otherwise), by one `caller` (an email) and within a "
+            "`folder`. Each entry: commit, UTC time, caller, verb (null for a commit not made "
+            "by this server), paths and a per-path diff stat (lines added and deleted); never "
+            "a body or a diff. Returns total and page with every page. limit defaults to 50 "
+            "and is capped at 200. Deleted notes show at their path in the trash."
+        ),
+    )
+    async def recent_changes(
+        ctx: Context[Any, Any],
+        since: datetime | None = None,
+        caller: str | None = None,
+        folder: str | None = None,
+        limit: int = 50,
+        page: int = 1,
+    ) -> CallToolResult:
+        return await run(
+            ctx,
+            "recent_changes",
+            lambda who: service.recent_changes(
+                who, since=since, caller_filter=caller, folder=folder, limit=limit, page=page
+            ),
+        )
+
+    # @spec VAULT-HIST-002, VAULT-HIST-005
+    @mcp.tool(
+        name="note_history",
+        title="A note's history",
+        annotations=READ_ONLY,
+        description=(
+            "The commits that touched the note, by path or by name as read_note resolves it, "
+            "newest first and following renames. Entries are as in recent_changes. Returns "
+            "path, total and page with every page. limit defaults to 50 and is capped at 200."
+        ),
+    )
+    async def note_history(
+        ctx: Context[Any, Any], note: str, limit: int = 50, page: int = 1
+    ) -> CallToolResult:
+        return await run(
+            ctx,
+            "note_history",
+            lambda who: service.note_history(who, note, limit=limit, page=page),
         )
 
     # --- write tools -----------------------------------------------------------------------

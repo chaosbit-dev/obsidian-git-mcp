@@ -9,6 +9,7 @@ git's own error text is scrubbed of the token before it goes anywhere (VAULT-ID-
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 TOKEN_ENV = "OBSIDIAN_GIT_MCP_TOKEN"
+CALLER_TRAILER = "Vault-Caller"
 
 # Settings every git call runs with. The helper list is reset first so no system or user helper
 # (osxkeychain, store) ever sees, or saves, a token.
@@ -55,6 +57,90 @@ class TreeEntry:
     @property
     def is_file(self) -> bool:
         return self.kind == "blob" and self.mode in ("100644", "100755")
+
+
+@dataclass(frozen=True)
+class PathChange:
+    path: str  # repository-relative
+    added: int | None  # None for a binary file
+    deleted: int | None
+    renamed_from: str | None = None
+
+
+@dataclass(frozen=True)
+class LogEntry:
+    commit: str
+    time: int  # committer time, seconds since the epoch
+    author_email: str
+    trailer_caller: str | None
+    subject: str
+    changes: tuple[PathChange, ...]
+
+
+_STAT = re.compile(r"(\d+|-)\t(\d+|-)\t")
+_HASH = re.compile(r"[0-9a-f]{40,64}")
+
+
+def _malformed(why: str) -> GitError:
+    return GitError(["log"], 0, f"unparseable git log output: {why}")
+
+
+def parse_log(out: bytes) -> list[LogEntry]:
+    """Parse `log_entries`' output: NUL-separated tokens in a fixed grammar.
+
+    git writes no NUL inside a subject, trailer or path, so the tokens cannot be forged by
+    their text: a header is exactly five tokens, and the stat tokens after it are read by
+    position (a rename's two paths follow its empty-path stat token).
+    """
+    tokens = [t.decode("utf-8", "surrogateescape") for t in out.split(b"\0")]
+    entries: list[LogEntry] = []
+    i = 0
+    while i < len(tokens):
+        if not tokens[i].strip("\n"):
+            i += 1
+            continue
+        if i + 5 > len(tokens):
+            raise _malformed("a header is cut short")
+        commit, stamp, email, subject, trailer = tokens[i : i + 5]
+        commit = commit.lstrip("\n")
+        if not _HASH.fullmatch(commit) or not stamp.isdigit():
+            raise _malformed("a header does not start with a commit id and time")
+        i += 5
+        changes: list[PathChange] = []
+        while i < len(tokens):
+            token = tokens[i].lstrip("\n")
+            found = _STAT.match(token)
+            if found is None:
+                break
+            i += 1
+            name = token[found.end() :]
+            renamed_from = None
+            if not name:  # a rename: old and new path follow
+                if i + 2 > len(tokens):
+                    raise _malformed("a rename is cut short")
+                renamed_from, name = tokens[i], tokens[i + 1]
+                i += 2
+            added, deleted = found.group(1), found.group(2)
+            changes.append(
+                PathChange(
+                    name,
+                    int(added) if added.isdigit() else None,
+                    int(deleted) if deleted.isdigit() else None,
+                    renamed_from,
+                )
+            )
+        callers = [line.strip() for line in trailer.splitlines() if line.strip()]
+        entries.append(
+            LogEntry(
+                commit,
+                int(stamp),
+                email,
+                callers[0] if callers else None,
+                subject,
+                tuple(changes),
+            )
+        )
+    return entries
 
 
 # @spec VAULT-ID-006
@@ -170,6 +256,19 @@ class Repo:
                 if path and path not in times:
                     times[path] = when
         return times
+
+    def log_entries(self, path: str | None = None, rev: str = "HEAD") -> list[LogEntry]:
+        """Every commit reachable from `rev`, newest first, with its changed paths and stat.
+
+        With `path`, only the commits that touched it, following it across renames. A merge
+        shows its changes against its first parent. Raises GitError if git's output does not
+        parse, rather than returning a shorter history.
+        """
+        trailers = f"%(trailers:key={CALLER_TRAILER},valueonly)"
+        fmt = f"--format=%H%x00%ct%x00%ae%x00%s%x00{trailers}"
+        args = ["log", fmt, "--numstat", "-z", "--diff-merges=first-parent"]
+        args += ["--follow", rev, "--", path] if path else ["--no-renames", rev]
+        return parse_log(self.git(*args))
 
     # writing ---------------------------------------------------------------------------------
     def hash_blob(self, data: bytes) -> str:
