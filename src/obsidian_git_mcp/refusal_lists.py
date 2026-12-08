@@ -84,10 +84,12 @@ class Lists:
         k = key(path.strip("/"))
         return any(key(p.strip("/")) == k for p in self.pins)
 
+    # @spec VAULT-REFUSE-008
     def matches(self, text: str) -> int:
         """How many times the guard patterns match `text`, searched with no flags (REFUSE-008)."""
         return sum(self.line_matches(text))
 
+    # @spec VAULT-REFUSE-007, VAULT-REFUSE-008
     def line_matches(self, text: str) -> list[int]:
         """The matches of the whole of `text`, counted per line: only counts, never text.
 

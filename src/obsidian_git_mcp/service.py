@@ -920,14 +920,14 @@ class VaultService:
         """Refuse a call that would raise the guard match count.
 
         Reports the count and where the added matches are (file and line numbers, `path`,
-        `message`), never a pattern, a matched text or a line's text. A path hit's `file` is the
-        caller's own vault path, which may itself contain the matched word: it is named, not
-        quoted from a match, and it never reaches a log line.
+        `message`), never a pattern, a matched text or a line's text. A path that matches a
+        guard is never named: a path hit says only that a path matched, and a content hit in a
+        file whose path matches carries its line numbers without the `file`.
         """
         if not lists.guards:
             return
         before = after = 0
-        added_paths: list[str] = []
+        path_hit = False
         hits: list[dict[str, object]] = []
         moved = self._moved_source(snap, plan)
         for path, new in plan.files.items():
@@ -944,10 +944,13 @@ class VaultService:
                 if old is None and moved is not None and path == plan.target:
                     base, base_path = snap.text(moved), lists.matches(snap.repo_path(moved))
                 if in_path > base_path:
-                    added_paths.append(path)
+                    path_hit = True
                 lines = self._added_lines(lists, base, new)
                 if lines:
-                    hit: dict[str, object] = {"in": "content", "file": path, "lines": lines[:20]}
+                    hit: dict[str, object] = {"in": "content"}
+                    if not in_path:
+                        hit["file"] = path
+                    hit["lines"] = lines[:20]
                     if len(lines) > 20:
                         hit["truncated"] = True
                     hits.append(hit)
@@ -955,7 +958,9 @@ class VaultService:
         named = sum(lists.matches(snap.repo_path(p)) for p in plan.files)
         in_message = max(0, lists.matches(message) - named)
         after += in_message
-        hits.extend({"in": "path", "file": path} for path in added_paths)
+        # a path hit names no path, since the path itself holds the match (VAULT-REFUSE-007)
+        if path_hit:
+            hits.append({"in": "path"})
         if in_message:
             hits.append({"in": "message"})
         if after > before:

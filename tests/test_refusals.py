@@ -14,10 +14,10 @@ from obsidian_git_mcp.errors import VaultError
 from obsidian_git_mcp.refusal_lists import Lists
 from obsidian_git_mcp.service import Plan, VaultService
 from tests.conftest import (
+    GUARD_PATTERN,
     GUARD_WORD,
     OWNER,
     PINNED_LIST,
-    REFUSAL_TEXT,
     SEED,
     Clock,
     FakeRefusals,
@@ -30,7 +30,6 @@ from tests.conftest import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-GUARD_PATTERN = REFUSAL_TEXT["guards.yaml"].strip()
 ALL_SOURCES = {"superseded.yaml", "pins.txt", "guards.yaml"}
 
 
@@ -447,13 +446,12 @@ def test_two_hits_on_one_line_report_the_line_once(service: VaultService) -> Non
 def test_per_hit_match_counts_sum_to_added_matches(service: VaultService) -> None:
     body = f"{GUARD_WORD}\nclean\n{GUARD_WORD} {GUARD_WORD}\n{GUARD_WORD}\n"
     err = refused("refused_guard", service.create_note, OWNER, "ideas/New.md", body)
-    lines = err.detail["hits"][0]["lines"]
-    # hits carry no per-line counts, so this sums line_matches() over the body; it equals
-    # added_matches only because the file is new (nothing held before, no path or message hit)
-    lists = Lists(guards=[re.compile(GUARD_PATTERN)])
-    per_line = lists.line_matches(body)
-    assert [n for n, count in enumerate(per_line, start=1) if count] == lines
-    assert sum(per_line) == lists.matches(body) == err.detail["added_matches"]
+    # hits carry no per-line counts, so each hit line is weighed by line_matches() of the body;
+    # the sum equals added_matches because the file is new (nothing held, no path or message hit)
+    per_line = Lists(guards=[re.compile(GUARD_PATTERN)]).line_matches(body)
+    (hit,) = err.detail["hits"]
+    assert hit["file"] == "ideas/New.md"
+    assert sum(per_line[line - 1] for line in hit["lines"]) == err.detail["added_matches"]
 
 
 # @spec VAULT-REFUSE-007, VAULT-REFUSE-008
@@ -476,10 +474,9 @@ def test_a_move_between_matching_paths_reports_no_path_hit(service: VaultService
     plan = Plan("move_note", made, {gone: None, made: f"# A\n{GUARD_WORD}\n"}, source=gone)
     with pytest.raises(VaultError) as exc:
         service._guard(snap, plan, lists, "vault: move")
-    assert exc.value.detail == {
-        "added_matches": 1,
-        "hits": [{"in": "content", "file": made, "lines": [2]}],
-    }
+    # the note's own path holds the word, so its content hit carries no `file`
+    assert exc.value.detail == {"added_matches": 1, "hits": [{"in": "content", "lines": [2]}]}
+    assert_no_text(exc.value)
 
 
 # @spec VAULT-REFUSE-007
@@ -494,7 +491,8 @@ def test_path_hits_are_per_path_not_on_the_net_change(service: VaultService) -> 
     plan = Plan("move_note", made, {gone: None, made: "# A\n", other: "# C\n"}, source=gone)
     with pytest.raises(VaultError) as exc:
         service._guard(snap, plan, lists, "vault: move")
-    assert exc.value.detail == {"added_matches": 1, "hits": [{"in": "path", "file": other}]}
+    assert exc.value.detail == {"added_matches": 1, "hits": [{"in": "path"}]}
+    assert_no_text(exc.value)
 
 
 # @spec VAULT-REFUSE-007
@@ -511,10 +509,8 @@ def test_a_moved_note_reports_no_line_it_already_held(
         blob(remote, "notes/Legacy.md"),
         f"notes/{GUARD_WORD}.md",
     )
-    assert err.detail == {
-        "added_matches": 1,
-        "hits": [{"in": "path", "file": f"notes/{GUARD_WORD}.md"}],
-    }
+    assert err.detail == {"added_matches": 1, "hits": [{"in": "path"}]}
+    assert_no_text(err)
     assert remote.show("notes/Legacy.md") == SEED["notes/Legacy.md"]
 
 
@@ -553,12 +549,22 @@ def test_a_line_the_file_already_held_is_not_reported(
 
 
 # @spec VAULT-REFUSE-007
-def test_a_path_hit_reports_the_file_without_line_numbers(service: VaultService) -> None:
+def test_a_path_hit_names_neither_the_file_nor_a_line(service: VaultService) -> None:
     err = refused("refused_guard", service.create_note, OWNER, f"ideas/{GUARD_WORD}.md", "# New\n")
+    assert err.detail == {"added_matches": 1, "hits": [{"in": "path"}]}
+    assert_no_text(err)
+
+
+# @spec VAULT-REFUSE-007
+def test_a_content_hit_in_a_matching_path_omits_the_file(service: VaultService) -> None:
+    err = refused(
+        "refused_guard", service.create_note, OWNER, f"ideas/{GUARD_WORD}.md", f"# {GUARD_WORD}\n"
+    )
     assert err.detail == {
-        "added_matches": 1,
-        "hits": [{"in": "path", "file": f"ideas/{GUARD_WORD}.md"}],
+        "added_matches": 2,
+        "hits": [{"in": "content", "lines": [1]}, {"in": "path"}],
     }
+    assert_no_text(err)
 
 
 # @spec VAULT-REFUSE-007
@@ -578,13 +584,10 @@ def test_a_move_that_rewrites_links_reports_the_other_note(
         "hits": [
             {"in": "content", "file": "ideas/Alpha.md", "lines": [10, 11, 12]},
             {"in": "content", "file": "notes/Gamma.md", "lines": [8]},
-            {"in": "path", "file": f"ideas/{GUARD_WORD}.md"},
+            {"in": "path"},
         ],
     }
-    # the one place the word appears: a path hit names the caller's own vault path, which holds it
-    # (the Want asks for `file`); the pattern, and any line's text, stay out of the detail
-    assert GUARD_PATTERN not in repr(err.detail)
-    assert repr(err.detail).replace(f"ideas/{GUARD_WORD}.md", "").count(GUARD_WORD) == 0
+    assert_no_text(err)
 
 
 # @spec VAULT-REFUSE-007

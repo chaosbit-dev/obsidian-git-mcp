@@ -41,6 +41,7 @@ HOST = "vault-mcp.test"
 OWNER_EMAIL = "owner@example.com"
 READER_EMAIL = "reader@example.com"
 GUARD_WORD = "Voldemort"  # stands in for a guarded name; tests may print it, it is a fixture
+GUARD_PATTERN = rf"\b{GUARD_WORD}\b"  # the one guard pattern guards.yaml lists
 
 OWNER = Identity(OWNER_EMAIL, "write", "Owner Person", "owner@example.com")
 READER = Identity(READER_EMAIL, "read", "Reader Person", "reader@example.com")
@@ -86,7 +87,7 @@ REFUSAL_TEXT = {
         "datapad/ideas/Pinned.md: homelab-batch/docs/x.md\nother/a.md: other/b.md\n"
     ),
     "pins.txt": "README.md\nideas/README.md\nnotes/README.md\n",
-    "guards.yaml": rf"\b{GUARD_WORD}\b" + "\n",
+    "guards.yaml": GUARD_PATTERN + "\n",
 }
 
 

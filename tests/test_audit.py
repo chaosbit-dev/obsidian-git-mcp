@@ -24,7 +24,16 @@ from mcp.client.streamable_http import streamable_http_client
 from obsidian_git_mcp.errors import VaultError
 from obsidian_git_mcp.server import ARCHIVE_TOOL, READ_TOOLS, WRITE_TOOLS, build_app
 from obsidian_git_mcp.service import AUDIT_LOGGER
-from tests.conftest import GUARD_WORD, HOST, OWNER, OWNER_EMAIL, READER, READER_EMAIL, REFUSAL_TEXT
+from tests.conftest import (
+    GUARD_PATTERN,
+    GUARD_WORD,
+    HOST,
+    OWNER,
+    OWNER_EMAIL,
+    READER,
+    READER_EMAIL,
+    git,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -38,7 +47,6 @@ if TYPE_CHECKING:
 TOOL_FIELDS = {"time", "email", "tool", "paths", "count", "commit", "outcome"}
 REQUEST_FIELDS = {"time", "status", "method", "path", "email", "reason"}
 UNOFFERED_TOOL = "drop_vault"
-GUARD_PATTERN = REFUSAL_TEXT["guards.yaml"].strip()
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -118,6 +126,11 @@ async def mcp_session(app: Starlette, token: str) -> AsyncIterator[ClientSession
         ):
             await session.initialize()
             yield session
+
+
+def blob(remote: Remote, path: str) -> str:
+    """The git blob id of `path` at the remote branch tip: what the service calls `revision`."""
+    return git(remote.bare, "rev-parse", f"{remote.branch}:{path}").strip()
 
 
 def app_for(settings: Settings, service: VaultService, access_keys: AccessKeys) -> Starlette:
@@ -339,13 +352,63 @@ def test_guard_refusal_with_path_hit_logs_no_hits(
 ) -> None:
     with pytest.raises(VaultError) as raised:
         service.create_note(OWNER, f"ideas/{GUARD_WORD}.md", "# New\n")
-    assert raised.value.detail["hits"] == [{"in": "path", "file": f"ideas/{GUARD_WORD}.md"}]
+    assert raised.value.detail["hits"] == [{"in": "path"}]
 
     only_tool_entry(audit)
     logged = everything_logged(audit)
     assert GUARD_WORD not in logged
     assert GUARD_PATTERN not in logged
     assert "hits" not in logged
+
+
+# @spec VAULT-AUDIT-002, VAULT-REFUSE-007
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("create_note", {"path": f"ideas/{GUARD_WORD}.md", "body": "# New\n"}),
+        ("move_note", {"note": "ideas/Beta.md", "new_path": f"ideas/{GUARD_WORD}.md"}),
+    ],
+    ids=["path-hit", "move-rewriting-links"],
+)
+async def test_guard_refusal_through_the_server_never_carries_the_guard_word(
+    settings: Settings,
+    service: VaultService,
+    remote: Remote,
+    access_keys: AccessKeys,
+    audit: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, Any],
+) -> None:
+    """A real tool call, through server.py's error handling, with every logger at DEBUG."""
+    if tool == "move_note":
+        arguments = {**arguments, "revision": blob(remote, arguments["note"])}
+    raised: list[VaultError] = []
+    call = getattr(service, tool)
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return call(*args, **kwargs)
+        except VaultError as error:
+            raised.append(error)
+            raise
+
+    monkeypatch.setattr(service, tool, spy)
+    app = app_for(settings, service, access_keys)
+    async with mcp_session(app, access_keys.token(OWNER_EMAIL)) as session:
+        result = await session.call_tool(tool, arguments)
+
+    (err,) = raised
+    assert err.code == "refused_guard"
+    assert {"in": "path"} in err.detail["hits"]
+    assert result.is_error
+    payload = [result.model_dump_json(), *(repr(c) for c in result.content)]
+    assert '"refused_guard"' in payload[0]
+    logged = everything_logged(audit)
+    assert only_tool_entry(audit)["outcome"] == "refused_guard"
+    for text in (str(err), repr(err.args), repr(err.detail), *payload, logged):
+        assert GUARD_WORD not in text
+        assert GUARD_PATTERN not in text
 
 
 # --- VAULT-AUDIT-003: refused before any tool runs (through the app) --------------------------
