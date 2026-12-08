@@ -87,20 +87,24 @@ class Lists:
     # @spec VAULT-REFUSE-008
     def matches(self, text: str) -> int:
         """How many times the guard patterns match `text`, searched with no flags (REFUSE-008)."""
-        return sum(self.line_matches(text))
+        return sum(1 for pattern in self.guards or [] for _ in pattern.finditer(text))
 
     # @spec VAULT-REFUSE-007, VAULT-REFUSE-008
     def line_matches(self, text: str) -> list[int]:
         """The matches of the whole of `text`, counted per line: only counts, never text.
 
-        The patterns run over the whole text (so anchors and lookarounds behave as in the total);
-        a match is attributed to the line it starts on, so the counts sum to the total.
+        `matches()` stays the authoritative count; this spreads the same matches over lines.
+        The patterns run over the whole text, as in `matches()` (so anchors and lookarounds
+        behave as in the total), and a match is attributed to the line it starts on. The
+        counts are checked against `matches(text)`, so the hits can never disagree with it.
         """
-        starts = [i for i, ch in enumerate(text) if ch == "\n"]
-        counts = [0] * (len(starts) + 1)
+        newlines = [i for i, ch in enumerate(text) if ch == "\n"]
+        counts = [0] * (len(newlines) + 1)
         for pattern in self.guards or []:
             for found in pattern.finditer(text):
-                counts[bisect.bisect_left(starts, found.start())] += 1
+                counts[bisect.bisect_left(newlines, found.start())] += 1
+        if sum(counts) != self.matches(text):
+            raise RuntimeError("guard line counts disagree with the total")  # no text, ever
         return counts
 
 

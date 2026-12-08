@@ -922,7 +922,11 @@ class VaultService:
         Reports the count and where the added matches are (file and line numbers, `path`,
         `message`), never a pattern, a matched text or a line's text. A path that matches a
         guard is never named: a path hit says only that a path matched, and a content hit in a
-        file whose path matches carries its line numbers without the `file`.
+        file whose path matches carries, instead of `file`, that file's 1-based `position` in
+        the call's affected files sorted alphabetically by vault path (str order, which is
+        UTF-8 byte order). The refusal then says so (`position_order`) and lists those files
+        as `affected`, each path that matches a guard as `None`, so the caller can resolve a
+        position even for a file it did not name (a move that rewrites links).
         """
         if not lists.guards:
             return
@@ -930,6 +934,9 @@ class VaultService:
         path_hit = False
         hits: list[dict[str, object]] = []
         moved = self._moved_source(snap, plan)
+        affected = sorted(plan.files)
+        # a path is withheld when its repo path or its vault path matches a guard
+        withheld = {p for p in affected if lists.matches(snap.repo_path(p)) or lists.matches(p)}
         for path, new in plan.files.items():
             repo_path = snap.repo_path(path)
             old = snap.text(path) if path in snap.entries else None
@@ -948,7 +955,9 @@ class VaultService:
                 lines = self._added_lines(lists, base, new)
                 if lines:
                     hit: dict[str, object] = {"in": "content"}
-                    if not in_path:
+                    if path in withheld:
+                        hit["position"] = affected.index(path) + 1
+                    else:
                         hit["file"] = path
                     hit["lines"] = lines[:20]
                     if len(lines) > 20:
@@ -964,7 +973,11 @@ class VaultService:
         if in_message:
             hits.append({"in": "message"})
         if after > before:
-            raise VaultError("refused_guard", {"added_matches": after - before, "hits": hits})
+            detail: dict[str, object] = {"added_matches": after - before, "hits": hits}
+            if any("position" in hit for hit in hits):
+                detail["position_order"] = "alphabetical"
+                detail["affected"] = [None if p in withheld else p for p in affected]
+            raise VaultError("refused_guard", detail)
 
     @staticmethod
     def _moved_source(snap: Snapshot, plan: Plan) -> str | None:

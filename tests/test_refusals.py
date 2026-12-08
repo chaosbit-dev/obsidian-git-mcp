@@ -474,8 +474,13 @@ def test_a_move_between_matching_paths_reports_no_path_hit(service: VaultService
     plan = Plan("move_note", made, {gone: None, made: f"# A\n{GUARD_WORD}\n"}, source=gone)
     with pytest.raises(VaultError) as exc:
         service._guard(snap, plan, lists, "vault: move")
-    # the note's own path holds the word, so its content hit carries no `file`
-    assert exc.value.detail == {"added_matches": 1, "hits": [{"in": "content", "lines": [2]}]}
+    # the note's own path holds the word, so its content hit carries its position, not `file`
+    assert exc.value.detail == {
+        "added_matches": 1,
+        "hits": [{"in": "content", "position": 2, "lines": [2]}],
+        "position_order": "alphabetical",
+        "affected": [None, None],
+    }
     assert_no_text(exc.value)
 
 
@@ -556,15 +561,87 @@ def test_a_path_hit_names_neither_the_file_nor_a_line(service: VaultService) -> 
 
 
 # @spec VAULT-REFUSE-007
-def test_a_content_hit_in_a_matching_path_omits_the_file(service: VaultService) -> None:
+def test_a_content_hit_in_a_matching_path_gives_its_position_not_its_file(
+    service: VaultService,
+) -> None:
     err = refused(
         "refused_guard", service.create_note, OWNER, f"ideas/{GUARD_WORD}.md", f"# {GUARD_WORD}\n"
     )
     assert err.detail == {
         "added_matches": 2,
-        "hits": [{"in": "content", "lines": [1]}, {"in": "path"}],
+        "hits": [{"in": "content", "position": 1, "lines": [1]}, {"in": "path"}],
+        "position_order": "alphabetical",
+        "affected": [None],
     }
     assert_no_text(err)
+
+
+# @spec VAULT-REFUSE-007
+def test_several_matching_files_get_distinct_positions_stable_across_runs(
+    service: VaultService, remote: Remote
+) -> None:
+    # two notes whose own paths hold the word link to Beta; moving Beta to a matching path
+    # rewrites those links, so the call hits files the caller never named
+    remote.mac_commit(
+        {
+            f"notes/{GUARD_WORD} A.md": "# A\n\nSee [[Beta]].\n",
+            f"notes/{GUARD_WORD} B.md": "# B\n\nx\n\nAnd [[Beta]].\n",
+        }
+    )
+    details = [
+        refused(
+            "refused_guard",
+            service.move_note,
+            OWNER,
+            "ideas/Beta.md",
+            blob(remote, "ideas/Beta.md"),
+            f"ideas/{GUARD_WORD}.md",
+        )
+        for _ in range(2)
+    ]
+    for err in details:
+        assert_no_text(err)
+    first, second = (err.detail for err in details)
+    assert first == second
+    # affected, alphabetical: Alpha, Beta, <the target>, Gamma, <A>, <B>
+    assert first == {
+        "added_matches": 12,
+        "hits": [
+            {"in": "content", "file": "ideas/Alpha.md", "lines": [10, 11, 12]},
+            {"in": "content", "file": "notes/Gamma.md", "lines": [8]},
+            {"in": "content", "position": 5, "lines": [3]},
+            {"in": "content", "position": 6, "lines": [5]},
+            {"in": "path"},
+        ],
+        "position_order": "alphabetical",
+        "affected": ["ideas/Alpha.md", "ideas/Beta.md", None, "notes/Gamma.md", None, None],
+    }
+    # every position points at a withheld slot, and no two hits share one
+    positions = [hit["position"] for hit in first["hits"] if "position" in hit]
+    assert len(set(positions)) == len(positions)
+    assert all(first["affected"][n - 1] is None for n in positions)
+
+
+# @spec VAULT-REFUSE-007
+def test_positions_follow_byte_order_not_the_order_of_the_plan(service: VaultService) -> None:
+    # "Z" sorts before "a" in byte order; a case-folding sort would swap them
+    low, high, plain = f"ideas/{GUARD_WORD} a.md", f"ideas/{GUARD_WORD} Z.md", "ideas/Plain.md"
+    snap: Any = SimpleNamespace(entries={}, text=lambda path: "", repo_path=lambda path: path)
+    lists = Lists(guards=[re.compile(GUARD_PATTERN)])
+    body = f"# x\n{GUARD_WORD}\n"
+    details = []
+    for order in ([low, high, plain], [plain, high, low]):
+        plan = Plan("create_note", order[0], dict.fromkeys(order, body))
+        with pytest.raises(VaultError) as exc:
+            service._guard(snap, plan, lists, "vault: create")
+        assert_no_text(exc.value)
+        details.append(exc.value.detail)
+    for detail in details:
+        assert detail["position_order"] == "alphabetical"
+        assert detail["affected"] == [plain, None, None]
+        assert {"in": "content", "position": 2, "lines": [2]} in detail["hits"]  # Z
+        assert {"in": "content", "position": 3, "lines": [2]} in detail["hits"]  # a
+        assert {"in": "content", "file": plain, "lines": [2]} in detail["hits"]
 
 
 # @spec VAULT-REFUSE-007
