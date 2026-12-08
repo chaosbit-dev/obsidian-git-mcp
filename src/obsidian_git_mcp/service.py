@@ -920,21 +920,28 @@ class VaultService:
         """Refuse a call that would raise the guard match count.
 
         Reports the count and where the added matches are (file and line numbers, `path`,
-        `message`), never a pattern, a matched text or a line's text.
+        `message`), never a pattern, a matched text or a line's text. A path hit's `file` is the
+        caller's own vault path, which may itself contain the matched word: it is named, not
+        quoted from a match, and it never reaches a log line.
         """
         if not lists.guards:
             return
         before = after = 0
+        path_before = path_after = 0
+        added_paths: list[str] = []
         hits: list[dict[str, object]] = []
         for path, new in plan.files.items():
             repo_path = snap.repo_path(path)
             old = snap.text(path) if path in snap.entries else None
+            in_path = lists.matches(repo_path)
             if old is not None:
-                before += lists.matches(old) + lists.matches(repo_path)
+                before += lists.matches(old) + in_path
+                path_before += in_path
             if new is not None:
-                after += lists.matches(new) + lists.matches(repo_path)
-                if old is None and lists.matches(repo_path):
-                    hits.append({"in": "path", "file": path})
+                after += lists.matches(new) + in_path
+                path_after += in_path
+                if old is None and in_path:
+                    added_paths.append(path)
                 lines = self._added_lines(lists, old, new)
                 if lines:
                     hit: dict[str, object] = {"in": "content", "file": path, "lines": lines[:20]}
@@ -945,6 +952,8 @@ class VaultService:
         named = sum(lists.matches(snap.repo_path(p)) for p in plan.files)
         in_message = max(0, lists.matches(message) - named)
         after += in_message
+        if path_after > path_before:  # a move between matching paths adds none
+            hits.extend({"in": "path", "file": path} for path in added_paths)
         if in_message:
             hits.append({"in": "message"})
         if after > before:

@@ -24,7 +24,7 @@ from mcp.client.streamable_http import streamable_http_client
 from obsidian_git_mcp.errors import VaultError
 from obsidian_git_mcp.server import ARCHIVE_TOOL, READ_TOOLS, WRITE_TOOLS, build_app
 from obsidian_git_mcp.service import AUDIT_LOGGER
-from tests.conftest import GUARD_WORD, HOST, OWNER, OWNER_EMAIL, READER, READER_EMAIL
+from tests.conftest import GUARD_WORD, HOST, OWNER, OWNER_EMAIL, READER, READER_EMAIL, REFUSAL_TEXT
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 TOOL_FIELDS = {"time", "email", "tool", "paths", "count", "commit", "outcome"}
 REQUEST_FIELDS = {"time", "status", "method", "path", "email", "reason"}
 UNOFFERED_TOOL = "drop_vault"
+GUARD_PATTERN = REFUSAL_TEXT["guards.yaml"].strip()
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -329,6 +330,7 @@ def test_guard_refusal_with_line_hits_logs_no_text_and_no_hits(
     assert r"\b" not in logged
     assert "hits" not in logged
     assert "About" not in logged
+    assert GUARD_PATTERN not in logged
 
 
 # @spec VAULT-AUDIT-002, VAULT-REFUSE-007
@@ -342,6 +344,7 @@ def test_guard_refusal_with_path_hit_logs_no_hits(
     only_tool_entry(audit)
     logged = everything_logged(audit)
     assert GUARD_WORD not in logged
+    assert GUARD_PATTERN not in logged
     assert "hits" not in logged
 
 

@@ -7,6 +7,7 @@ numbers and path or message markers (VAULT-REFUSE-007).
 
 from __future__ import annotations
 
+import bisect
 import logging
 import re
 from dataclasses import dataclass, field
@@ -85,14 +86,20 @@ class Lists:
 
     def matches(self, text: str) -> int:
         """How many times the guard patterns match `text`, searched with no flags (REFUSE-008)."""
-        return sum(1 for pattern in self.guards or [] for _ in pattern.finditer(text))
+        return sum(self.line_matches(text))
 
     def line_matches(self, text: str) -> list[int]:
-        """The match count of each line of `text`, from `matches()`; only counts, never text.
+        """The matches of the whole of `text`, counted per line: only counts, never text.
 
-        A match that spans lines is not attributed to any line (the total stays authoritative).
+        The patterns run over the whole text (so anchors and lookarounds behave as in the total);
+        a match is attributed to the line it starts on, so the counts sum to the total.
         """
-        return [self.matches(line) for line in text.split("\n")]
+        starts = [i for i, ch in enumerate(text) if ch == "\n"]
+        counts = [0] * (len(starts) + 1)
+        for pattern in self.guards or []:
+            for found in pattern.finditer(text):
+                counts[bisect.bisect_left(starts, found.start())] += 1
+        return counts
 
 
 def read(settings: Settings, reader: RefusalReader) -> Lists:

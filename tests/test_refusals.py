@@ -448,8 +448,36 @@ def test_per_hit_match_counts_sum_to_added_matches(service: VaultService) -> Non
     body = f"{GUARD_WORD}\nclean\n{GUARD_WORD} {GUARD_WORD}\n{GUARD_WORD}\n"
     err = refused("refused_guard", service.create_note, OWNER, "ideas/New.md", body)
     lines = err.detail["hits"][0]["lines"]
-    per_line = [body.split("\n")[n - 1].count(GUARD_WORD) for n in lines]
-    assert sum(per_line) == err.detail["added_matches"]
+    lists = Lists(guards=[re.compile(GUARD_PATTERN)])
+    per_line = lists.line_matches(body)
+    assert [n for n, count in enumerate(per_line, start=1) if count] == lines
+    assert sum(per_line) == lists.matches(body) == err.detail["added_matches"]
+
+
+# @spec VAULT-REFUSE-007, VAULT-REFUSE-008
+def test_hits_come_from_the_whole_text_search_for_anchored_patterns() -> None:
+    lists = Lists(guards=[re.compile(rf"^{GUARD_WORD}$"), re.compile(rf"{GUARD_WORD}\Z")])
+    text = f"{GUARD_WORD}\nx {GUARD_WORD}\n{GUARD_WORD}"
+    # no flags: ^ and $ anchor the whole text only, so line 1 matches nothing alone
+    assert lists.matches(text) == 1
+    assert lists.line_matches(text) == [0, 0, 1]
+    assert sum(lists.line_matches(text)) == lists.matches(text)
+
+
+# @spec VAULT-REFUSE-007
+def test_a_move_between_matching_paths_reports_no_path_hit(service: VaultService) -> None:
+    gone, made = f"ideas/{GUARD_WORD} A.md", f"ideas/{GUARD_WORD} B.md"
+    snap: Any = SimpleNamespace(
+        entries={gone: object()}, text=lambda path: "# A\n", repo_path=lambda path: path
+    )
+    lists = Lists(guards=[re.compile(GUARD_PATTERN)])
+    plan = Plan("move_note", made, {gone: None, made: f"# A\n{GUARD_WORD}\n"})
+    with pytest.raises(VaultError) as exc:
+        service._guard(snap, plan, lists, "vault: move")
+    assert exc.value.detail == {
+        "added_matches": 1,
+        "hits": [{"in": "content", "file": made, "lines": [2]}],
+    }
 
 
 # @spec VAULT-REFUSE-007
@@ -511,11 +539,14 @@ def test_a_move_that_rewrites_links_reports_the_other_note(
         "added_matches": 10,
         "hits": [
             {"in": "content", "file": "ideas/Alpha.md", "lines": [10, 11, 12]},
-            {"in": "path", "file": f"ideas/{GUARD_WORD}.md"},
             {"in": "content", "file": "notes/Gamma.md", "lines": [8]},
+            {"in": "path", "file": f"ideas/{GUARD_WORD}.md"},
         ],
     }
-    assert GUARD_PATTERN not in repr(err.detail)  # the path hit names the caller's own path
+    # the one place the word appears: a path hit names the caller's own vault path, which holds it
+    # (the Want asks for `file`); the pattern, and any line's text, stay out of the detail
+    assert GUARD_PATTERN not in repr(err.detail)
+    assert repr(err.detail).replace(f"ideas/{GUARD_WORD}.md", "").count(GUARD_WORD) == 0
 
 
 # @spec VAULT-REFUSE-007
