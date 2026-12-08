@@ -927,22 +927,25 @@ class VaultService:
         if not lists.guards:
             return
         before = after = 0
-        path_before = path_after = 0
         added_paths: list[str] = []
         hits: list[dict[str, object]] = []
+        moved = self._moved_source(snap, plan)
         for path, new in plan.files.items():
             repo_path = snap.repo_path(path)
             old = snap.text(path) if path in snap.entries else None
             in_path = lists.matches(repo_path)
             if old is not None:
                 before += lists.matches(old) + in_path
-                path_before += in_path
             if new is not None:
                 after += lists.matches(new) + in_path
-                path_after += in_path
-                if old is None and in_path:
+                # hits compare a file with what it held before; a moved note held its source's
+                # text and path, so a move between matching paths or of held text adds no hit
+                base, base_path = old, in_path if old is not None else 0
+                if old is None and moved is not None and path == plan.target:
+                    base, base_path = snap.text(moved), lists.matches(snap.repo_path(moved))
+                if in_path > base_path:
                     added_paths.append(path)
-                lines = self._added_lines(lists, old, new)
+                lines = self._added_lines(lists, base, new)
                 if lines:
                     hit: dict[str, object] = {"in": "content", "file": path, "lines": lines[:20]}
                     if len(lines) > 20:
@@ -952,12 +955,27 @@ class VaultService:
         named = sum(lists.matches(snap.repo_path(p)) for p in plan.files)
         in_message = max(0, lists.matches(message) - named)
         after += in_message
-        if path_after > path_before:  # a move between matching paths adds none
-            hits.extend({"in": "path", "file": path} for path in added_paths)
+        hits.extend({"in": "path", "file": path} for path in added_paths)
         if in_message:
             hits.append({"in": "message"})
         if after > before:
             raise VaultError("refused_guard", {"added_matches": after - before, "hits": hits})
+
+    @staticmethod
+    def _moved_source(snap: Snapshot, plan: Plan) -> str | None:
+        """The source when `plan` moves an existing note to its target, a path not yet used."""
+        source, dest = plan.source, plan.target
+        if (
+            source is None
+            or source == dest
+            or source not in snap.entries
+            or dest in snap.entries
+            or source not in plan.files
+            or plan.files[source] is not None
+            or plan.files.get(dest) is None
+        ):
+            return None
+        return source
 
     @staticmethod
     def _added_lines(lists: refusal_lists.Lists, old: str | None, new: str) -> list[int]:

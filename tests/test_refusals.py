@@ -448,6 +448,8 @@ def test_per_hit_match_counts_sum_to_added_matches(service: VaultService) -> Non
     body = f"{GUARD_WORD}\nclean\n{GUARD_WORD} {GUARD_WORD}\n{GUARD_WORD}\n"
     err = refused("refused_guard", service.create_note, OWNER, "ideas/New.md", body)
     lines = err.detail["hits"][0]["lines"]
+    # hits carry no per-line counts, so this sums line_matches() over the body; it equals
+    # added_matches only because the file is new (nothing held before, no path or message hit)
     lists = Lists(guards=[re.compile(GUARD_PATTERN)])
     per_line = lists.line_matches(body)
     assert [n for n, count in enumerate(per_line, start=1) if count] == lines
@@ -471,13 +473,49 @@ def test_a_move_between_matching_paths_reports_no_path_hit(service: VaultService
         entries={gone: object()}, text=lambda path: "# A\n", repo_path=lambda path: path
     )
     lists = Lists(guards=[re.compile(GUARD_PATTERN)])
-    plan = Plan("move_note", made, {gone: None, made: f"# A\n{GUARD_WORD}\n"})
+    plan = Plan("move_note", made, {gone: None, made: f"# A\n{GUARD_WORD}\n"}, source=gone)
     with pytest.raises(VaultError) as exc:
         service._guard(snap, plan, lists, "vault: move")
     assert exc.value.detail == {
         "added_matches": 1,
         "hits": [{"in": "content", "file": made, "lines": [2]}],
     }
+
+
+# @spec VAULT-REFUSE-007
+def test_path_hits_are_per_path_not_on_the_net_change(service: VaultService) -> None:
+    # the move keeps the path count level and a new file adds one: only the new file is a hit
+    gone, made = f"ideas/{GUARD_WORD} A.md", f"ideas/{GUARD_WORD} B.md"
+    other = f"ideas/{GUARD_WORD} C.md"
+    snap: Any = SimpleNamespace(
+        entries={gone: object()}, text=lambda path: "# A\n", repo_path=lambda path: path
+    )
+    lists = Lists(guards=[re.compile(GUARD_PATTERN)])
+    plan = Plan("move_note", made, {gone: None, made: "# A\n", other: "# C\n"}, source=gone)
+    with pytest.raises(VaultError) as exc:
+        service._guard(snap, plan, lists, "vault: move")
+    assert exc.value.detail == {"added_matches": 1, "hits": [{"in": "path", "file": other}]}
+
+
+# @spec VAULT-REFUSE-007
+def test_a_moved_note_reports_no_line_it_already_held(
+    service: VaultService, remote: Remote
+) -> None:
+    # notes/Legacy.md holds the word on line 3; the move adds a match only in the new path
+    assert SEED["notes/Legacy.md"].split("\n")[2].count(GUARD_WORD) == 1
+    err = refused(
+        "refused_guard",
+        service.move_note,
+        OWNER,
+        "notes/Legacy.md",
+        blob(remote, "notes/Legacy.md"),
+        f"notes/{GUARD_WORD}.md",
+    )
+    assert err.detail == {
+        "added_matches": 1,
+        "hits": [{"in": "path", "file": f"notes/{GUARD_WORD}.md"}],
+    }
+    assert remote.show("notes/Legacy.md") == SEED["notes/Legacy.md"]
 
 
 # @spec VAULT-REFUSE-007
