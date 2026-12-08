@@ -1,7 +1,8 @@
 """The configured refusal lists: pinned paths and guard patterns (VAULT-REFUSE-*).
 
 Guard patterns and the text they match are never put in an exception, a log line or a
-response: a refusal carries only the number of matches a call would add (VAULT-REFUSE-007).
+response: a refusal carries the number of matches a call would add and where they are, as line
+numbers and path or message markers (VAULT-REFUSE-007).
 """
 
 from __future__ import annotations
@@ -85,6 +86,13 @@ class Lists:
     def matches(self, text: str) -> int:
         """How many times the guard patterns match `text`, searched with no flags (REFUSE-008)."""
         return sum(1 for pattern in self.guards or [] for _ in pattern.finditer(text))
+
+    def line_matches(self, text: str) -> list[int]:
+        """The match count of each line of `text`, from `matches()`; only counts, never text.
+
+        A match that spans lines is not attributed to any line (the total stays authoritative).
+        """
+        return [self.matches(line) for line in text.split("\n")]
 
 
 def read(settings: Settings, reader: RefusalReader) -> Lists:

@@ -11,6 +11,7 @@ import re
 import shutil
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -916,21 +917,58 @@ class VaultService:
 
     # @spec VAULT-REFUSE-006, VAULT-REFUSE-007, VAULT-REFUSE-008
     def _guard(self, snap: Snapshot, plan: Plan, lists: refusal_lists.Lists, message: str) -> None:
-        """Refuse a call that would raise the guard match count; report only the count."""
+        """Refuse a call that would raise the guard match count.
+
+        Reports the count and where the added matches are (file and line numbers, `path`,
+        `message`), never a pattern, a matched text or a line's text.
+        """
         if not lists.guards:
             return
         before = after = 0
+        hits: list[dict[str, object]] = []
         for path, new in plan.files.items():
             repo_path = snap.repo_path(path)
-            if path in snap.entries:
-                before += lists.matches(snap.text(path)) + lists.matches(repo_path)
+            old = snap.text(path) if path in snap.entries else None
+            if old is not None:
+                before += lists.matches(old) + lists.matches(repo_path)
             if new is not None:
                 after += lists.matches(new) + lists.matches(repo_path)
+                if old is None and lists.matches(repo_path):
+                    hits.append({"in": "path", "file": path})
+                lines = self._added_lines(lists, old, new)
+                if lines:
+                    hit: dict[str, object] = {"in": "content", "file": path, "lines": lines[:20]}
+                    if len(lines) > 20:
+                        hit["truncated"] = True
+                    hits.append(hit)
         # the message names every changed path, and the paths are already counted above
         named = sum(lists.matches(snap.repo_path(p)) for p in plan.files)
-        after += max(0, lists.matches(message) - named)
+        in_message = max(0, lists.matches(message) - named)
+        after += in_message
+        if in_message:
+            hits.append({"in": "message"})
         if after > before:
-            raise VaultError("refused_guard", {"added_matches": after - before})
+            raise VaultError("refused_guard", {"added_matches": after - before, "hits": hits})
+
+    @staticmethod
+    def _added_lines(lists: refusal_lists.Lists, old: str | None, new: str) -> list[int]:
+        """1-based lines of `new` holding a match beyond the same line text matching in `old`."""
+        held: Counter[str] = Counter()
+        if old is not None:
+            for line, count in zip(old.split("\n"), lists.line_matches(old), strict=True):
+                if count:
+                    held[line] += 1
+        added: list[int] = []
+        for number, (line, count) in enumerate(
+            zip(new.split("\n"), lists.line_matches(new), strict=True), start=1
+        ):
+            if not count:
+                continue
+            if held[line] > 0:
+                held[line] -= 1
+            else:
+                added.append(number)
+        return added
 
     def _finish_checks(
         self, snap: Snapshot, plan: Plan, lists: refusal_lists.Lists, message: str
