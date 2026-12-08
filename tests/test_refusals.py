@@ -507,13 +507,14 @@ def test_a_move_that_rewrites_links_reports_the_other_note(
         blob(remote, "ideas/Beta.md"),
         f"ideas/{GUARD_WORD}.md",
     )
-    hits = err.detail["hits"]
-    assert {"in": "path", "file": f"ideas/{GUARD_WORD}.md"} in hits
-    others = [h for h in hits if h["in"] == "content"]
-    assert others
-    assert all(h["file"] != f"ideas/{GUARD_WORD}.md" for h in others)
-    assert all(h["lines"] and "truncated" not in h for h in others)
-    assert err.detail["added_matches"] >= 1 + len(others)
+    assert err.detail == {
+        "added_matches": 10,
+        "hits": [
+            {"in": "content", "file": "ideas/Alpha.md", "lines": [10, 11, 12]},
+            {"in": "path", "file": f"ideas/{GUARD_WORD}.md"},
+            {"in": "content", "file": "notes/Gamma.md", "lines": [8]},
+        ],
+    }
     assert GUARD_PATTERN not in repr(err.detail)  # the path hit names the caller's own path
 
 
@@ -544,7 +545,11 @@ def test_guard_refusal_logs_omit_pattern_and_match(
 ) -> None:
     with caplog.at_level(logging.DEBUG):
         refused(
-            "refused_guard", service.create_note, OWNER, "ideas/New.md", f"About {GUARD_WORD}.\n"
+            "refused_guard",
+            service.create_note,
+            OWNER,
+            "ideas/New.md",
+            f"Clean.\nAbout {GUARD_WORD}.\n",
         )
     assert caplog.records, "the refusal should be audited"
     for record in caplog.records:

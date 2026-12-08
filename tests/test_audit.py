@@ -315,6 +315,36 @@ def test_guard_refusal_logs_neither_the_pattern_nor_the_matching_text(
     assert r"\b" not in logged
 
 
+# @spec VAULT-AUDIT-002, VAULT-REFUSE-007
+def test_guard_refusal_with_line_hits_logs_no_text_and_no_hits(
+    service: VaultService, audit: pytest.LogCaptureFixture
+) -> None:
+    with pytest.raises(VaultError) as raised:
+        service.create_note(OWNER, "ideas/Delta.md", f"Clean.\nAbout {GUARD_WORD}.\n")
+    assert raised.value.detail["hits"][0]["lines"] == [2]
+
+    only_tool_entry(audit)
+    logged = everything_logged(audit)
+    assert GUARD_WORD not in logged
+    assert r"\b" not in logged
+    assert "hits" not in logged
+    assert "About" not in logged
+
+
+# @spec VAULT-AUDIT-002, VAULT-REFUSE-007
+def test_guard_refusal_with_path_hit_logs_no_hits(
+    service: VaultService, audit: pytest.LogCaptureFixture
+) -> None:
+    with pytest.raises(VaultError) as raised:
+        service.create_note(OWNER, f"ideas/{GUARD_WORD}.md", "# New\n")
+    assert raised.value.detail["hits"] == [{"in": "path", "file": f"ideas/{GUARD_WORD}.md"}]
+
+    only_tool_entry(audit)
+    logged = everything_logged(audit)
+    assert GUARD_WORD not in logged
+    assert "hits" not in logged
+
+
 # --- VAULT-AUDIT-003: refused before any tool runs (through the app) --------------------------
 
 
