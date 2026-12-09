@@ -386,6 +386,8 @@ def build_app(
 
     # --- write tools -----------------------------------------------------------------------
     # Registered on the one server; the caller's mode decides which are listed and callable.
+    # @spec VAULT-DRY-001, VAULT-DRY-002, VAULT-DRY-006
+    # Every one takes `dry_run`; no tool is added for it and no read tool takes it.
 
     @mcp.tool(
         name="create_note",
@@ -394,14 +396,22 @@ def build_app(
         description=(
             "A new note at a vault-relative path, with the given body and optional frontmatter "
             "`fields`, creating missing folders. Refuses a path that exists. Returns path, "
-            "revision and commit."
+            "revision and commit. "
+            "`dry_run: true` returns the unified diffs, the other notes it would touch and the "
+            "guard and size verdict, and changes nothing."
         ),
     )
     async def create_note(
-        ctx: Context[Any, Any], path: str, body: str, fields: dict[str, Any] | None = None
+        ctx: Context[Any, Any],
+        path: str,
+        body: str,
+        fields: dict[str, Any] | None = None,
+        dry_run: bool = False,
     ) -> CallToolResult:
         return await run(
-            ctx, "create_note", lambda who: service.create_note(who, path, body, fields)
+            ctx,
+            "create_note",
+            lambda who: service.create_note(who, path, body, fields, dry_run=dry_run),
         )
 
     @mcp.tool(
@@ -411,16 +421,24 @@ def build_app(
         description=(
             "Adds text at the end of the note, or at the end of the section whose heading is "
             "`under_heading` (a heading matching nothing, or more than once, is an error). "
-            "Takes no revision."
+            "Takes no revision. "
+            "`dry_run: true` returns the unified diffs, the other notes it would touch and the "
+            "guard and size verdict, and changes nothing."
         ),
     )
     async def append_to_note(
-        ctx: Context[Any, Any], note: str, text: str, under_heading: str | None = None
+        ctx: Context[Any, Any],
+        note: str,
+        text: str,
+        under_heading: str | None = None,
+        dry_run: bool = False,
     ) -> CallToolResult:
         return await run(
             ctx,
             "append_to_note",
-            lambda who: service.append_to_note(who, note, text, under_heading=under_heading),
+            lambda who: service.append_to_note(
+                who, note, text, under_heading=under_heading, dry_run=dry_run
+            ),
         )
 
     @mcp.tool(
@@ -430,7 +448,9 @@ def build_app(
         description=(
             "Replaces the whole body, or with `section` the body of that section, and/or sets "
             "frontmatter `fields` (null removes a field; other keys keep their bytes). "
-            "`revision` must be the note's current revision. Returns the new revision."
+            "`revision` must be the note's current revision. Returns the new revision. "
+            "`dry_run: true` returns the unified diffs, the other notes it would touch and the "
+            "guard and size verdict, and changes nothing."
         ),
     )
     async def edit_note(
@@ -440,12 +460,13 @@ def build_app(
         body: str | None = None,
         section: str | None = None,
         fields: dict[str, Any] | None = None,
+        dry_run: bool = False,
     ) -> CallToolResult:
         return await run(
             ctx,
             "edit_note",
             lambda who: service.edit_note(
-                who, note, revision, body=body, section=section, fields=fields
+                who, note, revision, body=body, section=section, fields=fields, dry_run=dry_run
             ),
         )
 
@@ -458,16 +479,23 @@ def build_app(
             "Replaces the one exact occurrence of `old` in the body with `new`. `revision` must "
             "be the note's current revision. Fails `not_found` if `old` is empty or absent, "
             "`ambiguous` with the match count if it occurs more than once. Frontmatter is "
-            "untouched. Returns path, new revision and commit."
+            "untouched. Returns path, new revision and commit. "
+            "`dry_run: true` returns the unified diffs, the other notes it would touch and the "
+            "guard and size verdict, and changes nothing."
         ),
     )
     async def replace_in_note(
-        ctx: Context[Any, Any], note: str, revision: str, old: str, new: str
+        ctx: Context[Any, Any],
+        note: str,
+        revision: str,
+        old: str,
+        new: str,
+        dry_run: bool = False,
     ) -> CallToolResult:
         return await run(
             ctx,
             "replace_in_note",
-            lambda who: service.replace_in_note(who, note, revision, old, new),
+            lambda who: service.replace_in_note(who, note, revision, old, new, dry_run=dry_run),
         )
 
     @mcp.tool(
@@ -477,14 +505,22 @@ def build_app(
         description=(
             "Moves or renames the note to `new_path`, rewriting links to it in the same commit. "
             "Refuses a destination in the trash or archive folder. Returns the new path and "
-            "revision, the other notes changed, and links left alone as ambiguous."
+            "revision, the other notes changed, and links left alone as ambiguous. "
+            "`dry_run: true` returns the unified diffs, the other notes it would touch and the "
+            "guard and size verdict, and changes nothing."
         ),
     )
     async def move_note(
-        ctx: Context[Any, Any], note: str, revision: str, new_path: str
+        ctx: Context[Any, Any],
+        note: str,
+        revision: str,
+        new_path: str,
+        dry_run: bool = False,
     ) -> CallToolResult:
         return await run(
-            ctx, "move_note", lambda who: service.move_note(who, note, revision, new_path)
+            ctx,
+            "move_note",
+            lambda who: service.move_note(who, note, revision, new_path, dry_run=dry_run),
         )
 
     @mcp.tool(
@@ -494,11 +530,19 @@ def build_app(
         description=(
             "Moves the note into the trash folder at its vault-relative path beneath it "
             "(restore with move_note). Returns the trash path and how many links now point "
-            "at it."
+            "at it. "
+            "`dry_run: true` returns the unified diffs, the other notes it would touch and the "
+            "guard and size verdict, and changes nothing."
         ),
     )
-    async def delete_note(ctx: Context[Any, Any], note: str, revision: str) -> CallToolResult:
-        return await run(ctx, "delete_note", lambda who: service.delete_note(who, note, revision))
+    async def delete_note(
+        ctx: Context[Any, Any], note: str, revision: str, dry_run: bool = False
+    ) -> CallToolResult:
+        return await run(
+            ctx,
+            "delete_note",
+            lambda who: service.delete_note(who, note, revision, dry_run=dry_run),
+        )
 
     if settings.archive_folder:
 
@@ -508,7 +552,9 @@ def build_app(
             annotations=CHANGING,
             description=(
                 "Sets the given frontmatter `fields` and moves the note into the archive folder "
-                "at its vault-relative path beneath it, keeping links working, in one commit."
+                "at its vault-relative path beneath it, keeping links working, in one commit. "
+                "`dry_run: true` returns the unified diffs, the other notes it would touch and "
+                "the guard and size verdict, and changes nothing."
             ),
         )
         async def archive_note(
@@ -516,11 +562,12 @@ def build_app(
             note: str,
             revision: str,
             fields: dict[str, Any] | None = None,
+            dry_run: bool = False,
         ) -> CallToolResult:
             return await run(
                 ctx,
                 ARCHIVE_TOOL,
-                lambda who: service.archive_note(who, note, revision, fields),
+                lambda who: service.archive_note(who, note, revision, fields, dry_run=dry_run),
             )
 
     # @spec VAULT-ACC-001, VAULT-ACC-007
