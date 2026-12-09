@@ -57,6 +57,7 @@ _VERBS = {
     "create_note": "create",
     "append_to_note": "append",
     "edit_note": "edit",
+    "replace_in_note": "replace",
     "move_note": "move",
     "delete_note": "delete",
     "archive_note": "archive",
@@ -652,6 +653,24 @@ class VaultService:
             return Plan("edit_note", path, {path: new})
 
         return self._change(caller, "edit_note", lambda: self._check_arg(note), plan)
+
+    # @spec VAULT-TOOL-014, VAULT-TOOL-015, VAULT-WRITE-003
+    def replace_in_note(
+        self, caller: Identity, note: str, revision: str, old: str, new: str
+    ) -> Result:
+        def plan(snap: Snapshot, lists: refusal_lists.Lists) -> Plan:
+            path = self._source(snap, note)
+            parts = frontmatter.split(snap.text(path))
+            matches = parts.body.count(old) if old else 0
+            if matches == 0:
+                raise VaultError("not_found", {"note": path, "what": "old text"})
+            if matches > 1:
+                raise VaultError("ambiguous", {"note": path, "matches": matches})
+            self._check_revision(snap, path, revision)
+            new_body = parts.body.replace(old, new, 1)
+            return Plan("replace_in_note", path, {path: parts.head + new_body})
+
+        return self._change(caller, "replace_in_note", lambda: self._check_arg(note), plan)
 
     # @spec VAULT-TOOL-005, VAULT-TOOL-006, VAULT-NAME-006, VAULT-NAME-007, VAULT-REFUSE-003
     # @spec VAULT-LINK-004, VAULT-LINK-005, VAULT-LINK-006, VAULT-LINK-007, VAULT-LINK-008

@@ -19,4 +19,4 @@ Read tools, offered to every caller:
 - `recent_changes(since?, caller?, folder?, limit=50, page=1)`: the commits that changed notes, newest first. Each entry has the commit id, UTC time, caller, verb (null for a commit not made by this server), paths and a per-path diff stat; never a body or a diff. Returns `total` and `page`; `limit` is capped at 200.
 - `note_history(note, limit=50, page=1)`: the same entries for the commits that touched one note (resolved as `read_note` does), following renames.
 
-Write tools, offered to callers of mode `write`: `create_note`, `append_to_note`, `edit_note`, `move_note`, `delete_note` and, when an archive folder is configured, `archive_note`.
+Write tools, offered to callers of mode `write`: `create_note`, `append_to_note`, `edit_note`, `replace_in_note`, `move_note`, `delete_note` and, when an archive folder is configured, `archive_note`.
