@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import difflib
 import json
 import logging
 import os
@@ -51,6 +52,8 @@ SEARCH_CAP = 100
 LIST_CAP = 500
 HISTORY_DEFAULT = 50
 HISTORY_CAP = 200
+DRY_FILE_CAP = 8_000
+DRY_TOTAL_CAP = 32_000
 _VERB_SUBJECT = re.compile(r"vault: (\S+) ")
 _PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first", "stale info")
 _VERBS = {
@@ -315,6 +318,8 @@ class VaultService:
         count: int,
         commit: str | None,
         outcome: str,
+        *,
+        dry_run: bool = False,
     ) -> None:
         """One line per tool call. Never a body, a field value, a query or a guard pattern."""
         entry = {
@@ -326,9 +331,18 @@ class VaultService:
             "commit": commit,
             "outcome": outcome,
         }
+        if dry_run:
+            entry["dry_run"] = True
         audit_log.info(json.dumps(entry, ensure_ascii=False))
 
-    def _call(self, caller: Identity, tool: str, body: Callable[[], _Outcome]) -> Result:
+    def _call(
+        self,
+        caller: Identity,
+        tool: str,
+        body: Callable[[], _Outcome],
+        *,
+        dry_run: bool = False,
+    ) -> Result:
         """Run a tool body and write its audit line, success or failure.
 
         A failed call logs no paths: it read or changed none, and a refused path may itself
@@ -337,12 +351,12 @@ class VaultService:
         try:
             result, paths, count, commit = body()
         except VaultError as exc:
-            self._audit(caller, tool, [], 0, None, exc.code)
+            self._audit(caller, tool, [], 0, None, exc.code, dry_run=dry_run)
             raise
         except Exception:
-            self._audit(caller, tool, [], 0, None, "error")
+            self._audit(caller, tool, [], 0, None, "error", dry_run=dry_run)
             raise
-        self._audit(caller, tool, paths, count, commit, "ok")
+        self._audit(caller, tool, paths, count, commit, "ok", dry_run=dry_run)
         return result
 
     # read tools --------------------------------------------------------------
@@ -636,7 +650,12 @@ class VaultService:
 
     # @spec VAULT-TOOL-002, VAULT-NAME-006, VAULT-NAME-007, VAULT-REFUSE-004
     def create_note(
-        self, caller: Identity, path: str, body: str, fields: Fields | None = None
+        self,
+        caller: Identity,
+        path: str,
+        body: str,
+        fields: Fields | None = None,
+        dry_run: bool = False,
     ) -> Result:
         def check() -> None:
             confine(path)
@@ -649,11 +668,16 @@ class VaultService:
                 raise VaultError("refused_pinned", {"path": dest})
             return Plan("create_note", dest, {dest: frontmatter.with_fields(body, fields)})
 
-        return self._change(caller, "create_note", check, plan)
+        return self._change(caller, "create_note", check, plan, dry_run=dry_run)
 
     # @spec VAULT-TOOL-003, VAULT-SECT-001, VAULT-SECT-002, VAULT-SECT-003
     def append_to_note(
-        self, caller: Identity, note: str, text: str, under_heading: str | None = None
+        self,
+        caller: Identity,
+        note: str,
+        text: str,
+        under_heading: str | None = None,
+        dry_run: bool = False,
     ) -> Result:
         def plan(snap: Snapshot, lists: refusal_lists.Lists) -> Plan:
             path = self._source(snap, note)
@@ -661,7 +685,9 @@ class VaultService:
             new_body = sections.append(parts.body, text, under_heading)
             return Plan("append_to_note", path, {path: parts.head + new_body})
 
-        return self._change(caller, "append_to_note", lambda: self._check_arg(note), plan)
+        return self._change(
+            caller, "append_to_note", lambda: self._check_arg(note), plan, dry_run=dry_run
+        )
 
     # @spec VAULT-TOOL-004, VAULT-FM-001, VAULT-FM-002, VAULT-FM-003, VAULT-FM-004
     def edit_note(
@@ -672,6 +698,7 @@ class VaultService:
         body: str | None = None,
         section: str | None = None,
         fields: Fields | None = None,
+        dry_run: bool = False,
     ) -> Result:
         def plan(snap: Snapshot, lists: refusal_lists.Lists) -> Plan:
             path = self._source(snap, note)
@@ -688,11 +715,19 @@ class VaultService:
                 new = self._set_fields(path, new, fields)
             return Plan("edit_note", path, {path: new})
 
-        return self._change(caller, "edit_note", lambda: self._check_arg(note), plan)
+        return self._change(
+            caller, "edit_note", lambda: self._check_arg(note), plan, dry_run=dry_run
+        )
 
     # @spec VAULT-TOOL-014, VAULT-TOOL-015, VAULT-WRITE-003
     def replace_in_note(
-        self, caller: Identity, note: str, revision: str, old: str, new: str
+        self,
+        caller: Identity,
+        note: str,
+        revision: str,
+        old: str,
+        new: str,
+        dry_run: bool = False,
     ) -> Result:
         def plan(snap: Snapshot, lists: refusal_lists.Lists) -> Plan:
             path = self._source(snap, note)
@@ -706,11 +741,20 @@ class VaultService:
             new_body = parts.body.replace(old, new, 1)
             return Plan("replace_in_note", path, {path: parts.head + new_body})
 
-        return self._change(caller, "replace_in_note", lambda: self._check_arg(note), plan)
+        return self._change(
+            caller, "replace_in_note", lambda: self._check_arg(note), plan, dry_run=dry_run
+        )
 
     # @spec VAULT-TOOL-005, VAULT-TOOL-006, VAULT-NAME-006, VAULT-NAME-007, VAULT-REFUSE-003
     # @spec VAULT-LINK-004, VAULT-LINK-005, VAULT-LINK-006, VAULT-LINK-007, VAULT-LINK-008
-    def move_note(self, caller: Identity, note: str, revision: str, new_path: str) -> Result:
+    def move_note(
+        self,
+        caller: Identity,
+        note: str,
+        revision: str,
+        new_path: str,
+        dry_run: bool = False,
+    ) -> Result:
         """Also returns `ambiguous_links`: links left alone because they were already ambiguous."""
 
         def check() -> None:
@@ -748,11 +792,13 @@ class VaultService:
                 return Plan("move_note", source, {}, extra={"ambiguous_links": []})
             return self._move_plan(snap, "move_note", source, dest, snap.text(source))
 
-        return self._change(caller, "move_note", check, plan)
+        return self._change(caller, "move_note", check, plan, dry_run=dry_run)
 
     # @spec VAULT-TOOL-007, VAULT-TOOL-008, VAULT-TOOL-010, VAULT-TOOL-011, VAULT-REFUSE-003
     # @spec VAULT-LINK-008, VAULT-LINK-009
-    def delete_note(self, caller: Identity, note: str, revision: str) -> Result:
+    def delete_note(
+        self, caller: Identity, note: str, revision: str, dry_run: bool = False
+    ) -> Result:
         """Also returns `dangling_links`: how many links now point at the trashed note."""
         trash = self.settings.trash_folder.strip("/")
 
@@ -787,12 +833,17 @@ class VaultService:
                 extra={"dangling_links": dangling},
             )
 
-        return self._change(caller, "delete_note", check, plan)
+        return self._change(caller, "delete_note", check, plan, dry_run=dry_run)
 
     # @spec VAULT-TOOL-009, VAULT-TOOL-010, VAULT-REFUSE-003
     # @spec VAULT-LINK-004, VAULT-LINK-005, VAULT-LINK-008
     def archive_note(
-        self, caller: Identity, note: str, revision: str, fields: Fields | None = None
+        self,
+        caller: Identity,
+        note: str,
+        revision: str,
+        fields: Fields | None = None,
+        dry_run: bool = False,
     ) -> Result:
         archive = (self.settings.archive_folder or "").strip("/")
 
@@ -816,7 +867,7 @@ class VaultService:
             dest = self._free_path(snap, f"{archive}/{source}")
             return self._move_plan(snap, "archive_note", source, dest, text)
 
-        return self._change(caller, "archive_note", check, plan)
+        return self._change(caller, "archive_note", check, plan, dry_run=dry_run)
 
     # write helpers -----------------------------------------------------------
     def _check_arg(self, note: str) -> None:
@@ -1146,6 +1197,74 @@ class VaultService:
         self._reset_to_remote()
         return True
 
+    # @spec VAULT-DRY-001, VAULT-DRY-002, VAULT-DRY-003, VAULT-DRY-007
+    def _dry_outcome(self, snap: Snapshot, plan: Plan) -> _Outcome:
+        """What a real call would do, as diffs; nothing is written, the clone is reset."""
+        changed = self._changed(snap, plan)
+        revision: str | None = None
+        noted = plan.source if plan.source is not None else plan.target
+        if noted in snap.entries:
+            revision = snap.oid(noted)
+        result: Result = {
+            "dry_run": True,
+            "changed": changed,
+            "path": _clean(plan.target),
+            "revision": revision,
+            "answered_from": snap.commit,
+            "also_changed": [_clean(p) for p in plan.also_changed] if changed else [],
+            "files": self._dry_files(snap, plan) if changed else [],
+            "verdict": {"guard": "ok", "size": "ok"},
+            **plan.extra,
+        }
+        if not changed:
+            result["note"] = "nothing would change, so no commit was made"
+        # The clone is left as this call's fetch and reset left it (VAULT-DRY-007).
+        self._reset_quietly()
+        paths = list(plan.files) if changed else []
+        return result, paths, len(paths), None
+
+    # @spec VAULT-DRY-002, VAULT-DRY-003
+    def _dry_files(self, snap: Snapshot, plan: Plan) -> list[dict[str, Any]]:
+        """One entry per file in sorted path order, diffs capped per file and in total."""
+        budget = DRY_TOTAL_CAP
+        out: list[dict[str, Any]] = []
+        for path in sorted(plan.files):
+            new = plan.files[path]
+            entry: dict[str, Any] = {"path": _clean(path)}
+            old_path = path
+            if new is None:
+                if plan.source == path:
+                    entry["action"] = "rename"
+                    entry["renamed_to"] = _clean(plan.target)
+                    new_text = None
+                else:
+                    entry["action"] = "delete"
+                    new_text = ""
+            else:
+                new_text = new
+                if plan.source is not None and path == plan.target:
+                    entry["action"] = "rename"
+                    entry["renamed_from"] = _clean(plan.source)
+                    old_path = plan.source
+                elif path in snap.entries:
+                    entry["action"] = "change"
+                else:
+                    entry["action"] = "create"
+            if new_text is None:
+                diff = ""  # the content moves with the destination's entry
+            else:
+                old = snap.text(old_path) if old_path in snap.entries else ""
+                diff = _unified(path, old_path, old, new_text)
+            diff = _clean(diff)
+            room = min(DRY_FILE_CAP, budget)
+            if len(diff) > room:
+                diff = diff[:room]
+                entry["truncated"] = True
+            budget -= len(diff)
+            entry["diff"] = diff
+            out.append(entry)
+        return out
+
     # @spec VAULT-CLONE-003, VAULT-ID-003, VAULT-ID-005, VAULT-REFUSE-001, VAULT-REFUSE-009
     # @spec VAULT-WRITE-001, VAULT-WRITE-002, VAULT-WRITE-004, VAULT-WRITE-005, VAULT-WRITE-006
     # @spec VAULT-TOOL-012, VAULT-ERR-001, VAULT-ERR-002, VAULT-ERR-004
@@ -1155,8 +1274,13 @@ class VaultService:
         tool: str,
         check: Callable[[], None],
         plan_for: Callable[[Snapshot, refusal_lists.Lists], Plan],
+        *,
+        dry_run: bool = False,
     ) -> Result:
-        """A changing call: static checks, then up to two fetch-plan-commit-push attempts."""
+        """A changing call: static checks, then up to two fetch-plan-commit-push attempts.
+
+        A dry run makes one attempt and stops short of the commit (VAULT-DRY-001).
+        """
 
         def body() -> _Outcome:
             check()
@@ -1170,6 +1294,8 @@ class VaultService:
                         plan = plan_for(snap, lists)
                         message = self._message(plan)
                         self._finish_checks(snap, plan, lists, message)
+                        if dry_run:
+                            return self._dry_outcome(snap, plan)
                         if not self._changed(snap, plan):
                             unchanged: Result = {
                                 "path": _clean(plan.target),
@@ -1204,7 +1330,28 @@ class VaultService:
                     self._reset_quietly()
                     raise
 
-        return self._call(caller, tool, body)
+        return self._call(caller, tool, body, dry_run=dry_run)
+
+
+def _lines(text: str) -> list[str]:
+    """`text` split after each newline only (a lone carriage return is not a line break)."""
+    parts = text.split("\n")
+    last = parts.pop()
+    return [f"{p}\n" for p in parts] + ([last] if last else [])
+
+
+def _unified(path: str, old_path: str, old: str, new: str) -> str:
+    """A unified diff keeping each line's own ending, so a CRLF note diffs faithfully."""
+    lines = difflib.unified_diff(
+        _lines(old),
+        _lines(new),
+        fromfile=f"a/{old_path}",
+        tofile=f"b/{path}",
+    )
+    return "".join(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+        for line in lines
+    )
 
 
 def _respell(snap: Snapshot, folder: str) -> str:
