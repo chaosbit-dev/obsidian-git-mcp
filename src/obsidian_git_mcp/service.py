@@ -11,6 +11,7 @@ import re
 import shutil
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -916,21 +917,103 @@ class VaultService:
 
     # @spec VAULT-REFUSE-006, VAULT-REFUSE-007, VAULT-REFUSE-008
     def _guard(self, snap: Snapshot, plan: Plan, lists: refusal_lists.Lists, message: str) -> None:
-        """Refuse a call that would raise the guard match count; report only the count."""
+        """Refuse a call that would raise the guard match count.
+
+        Reports the count and where the added matches are (file and line numbers, `path`,
+        `message`), never a pattern, a matched text or a line's text. A path that matches a
+        guard is never named: a path hit says only that a path matched, and a content hit in a
+        file whose path matches carries, instead of `file`, that file's 1-based `position` in
+        the call's affected files sorted alphabetically by vault path (str order, which is
+        UTF-8 byte order). The refusal then says so (`position_order`) and lists those files
+        as `affected`, each path that matches a guard as `None`, so the caller can resolve a
+        position even for a file it did not name (a move that rewrites links).
+        """
         if not lists.guards:
             return
         before = after = 0
+        path_hit = False
+        hits: list[dict[str, object]] = []
+        moved = self._moved_source(snap, plan)
+        affected = sorted(plan.files)
+        # a path is withheld when its repo path or its vault path matches a guard
+        withheld = {p for p in affected if lists.matches(snap.repo_path(p)) or lists.matches(p)}
         for path, new in plan.files.items():
             repo_path = snap.repo_path(path)
-            if path in snap.entries:
-                before += lists.matches(snap.text(path)) + lists.matches(repo_path)
+            old = snap.text(path) if path in snap.entries else None
+            in_path = lists.matches(repo_path)
+            if old is not None:
+                before += lists.matches(old) + in_path
             if new is not None:
-                after += lists.matches(new) + lists.matches(repo_path)
+                after += lists.matches(new) + in_path
+                # hits compare a file with what it held before; a moved note held its source's
+                # text and path, so a move between matching paths or of held text adds no hit
+                base, base_path = old, in_path if old is not None else 0
+                if old is None and moved is not None and path == plan.target:
+                    base, base_path = snap.text(moved), lists.matches(snap.repo_path(moved))
+                if in_path > base_path:
+                    path_hit = True
+                lines = self._added_lines(lists, base, new)
+                if lines:
+                    hit: dict[str, object] = {"in": "content"}
+                    if path in withheld:
+                        hit["position"] = affected.index(path) + 1
+                    else:
+                        hit["file"] = path
+                    hit["lines"] = lines[:20]
+                    if len(lines) > 20:
+                        hit["truncated"] = True
+                    hits.append(hit)
         # the message names every changed path, and the paths are already counted above
         named = sum(lists.matches(snap.repo_path(p)) for p in plan.files)
-        after += max(0, lists.matches(message) - named)
+        in_message = max(0, lists.matches(message) - named)
+        after += in_message
+        # a path hit names no path, since the path itself holds the match (VAULT-REFUSE-007)
+        if path_hit:
+            hits.append({"in": "path"})
+        if in_message:
+            hits.append({"in": "message"})
         if after > before:
-            raise VaultError("refused_guard", {"added_matches": after - before})
+            detail: dict[str, object] = {"added_matches": after - before, "hits": hits}
+            if any("position" in hit for hit in hits):
+                detail["position_order"] = "alphabetical"
+                detail["affected"] = [None if p in withheld else p for p in affected]
+            raise VaultError("refused_guard", detail)
+
+    @staticmethod
+    def _moved_source(snap: Snapshot, plan: Plan) -> str | None:
+        """The source when `plan` moves an existing note to its target, a path not yet used."""
+        source, dest = plan.source, plan.target
+        if (
+            source is None
+            or source == dest
+            or source not in snap.entries
+            or dest in snap.entries
+            or source not in plan.files
+            or plan.files[source] is not None
+            or plan.files.get(dest) is None
+        ):
+            return None
+        return source
+
+    @staticmethod
+    def _added_lines(lists: refusal_lists.Lists, old: str | None, new: str) -> list[int]:
+        """1-based lines of `new` holding a match beyond the same line text matching in `old`."""
+        held: Counter[str] = Counter()
+        if old is not None:
+            for line, count in zip(old.split("\n"), lists.line_matches(old), strict=True):
+                if count:
+                    held[line] += 1
+        added: list[int] = []
+        for number, (line, count) in enumerate(
+            zip(new.split("\n"), lists.line_matches(new), strict=True), start=1
+        ):
+            if not count:
+                continue
+            if held[line] > 0:
+                held[line] -= 1
+            else:
+                added.append(number)
+        return added
 
     def _finish_checks(
         self, snap: Snapshot, plan: Plan, lists: refusal_lists.Lists, message: str

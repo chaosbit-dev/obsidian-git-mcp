@@ -1,11 +1,13 @@
 """The configured refusal lists: pinned paths and guard patterns (VAULT-REFUSE-*).
 
 Guard patterns and the text they match are never put in an exception, a log line or a
-response: a refusal carries only the number of matches a call would add (VAULT-REFUSE-007).
+response: a refusal carries the number of matches a call would add and where they are, as line
+numbers and path or message markers (VAULT-REFUSE-007).
 """
 
 from __future__ import annotations
 
+import bisect
 import logging
 import re
 from dataclasses import dataclass, field
@@ -82,9 +84,28 @@ class Lists:
         k = key(path.strip("/"))
         return any(key(p.strip("/")) == k for p in self.pins)
 
+    # @spec VAULT-REFUSE-008
     def matches(self, text: str) -> int:
         """How many times the guard patterns match `text`, searched with no flags (REFUSE-008)."""
         return sum(1 for pattern in self.guards or [] for _ in pattern.finditer(text))
+
+    # @spec VAULT-REFUSE-007, VAULT-REFUSE-008
+    def line_matches(self, text: str) -> list[int]:
+        """The matches of the whole of `text`, counted per line: only counts, never text.
+
+        `matches()` stays the authoritative count; this spreads the same matches over lines.
+        The patterns run over the whole text, as in `matches()` (so anchors and lookarounds
+        behave as in the total), and a match is attributed to the line it starts on. The
+        counts are checked against `matches(text)`, so the hits can never disagree with it.
+        """
+        newlines = [i for i, ch in enumerate(text) if ch == "\n"]
+        counts = [0] * (len(newlines) + 1)
+        for pattern in self.guards or []:
+            for found in pattern.finditer(text):
+                counts[bisect.bisect_left(newlines, found.start())] += 1
+        if sum(counts) != self.matches(text):
+            raise RuntimeError("guard line counts disagree with the total")  # no text, ever
+        return counts
 
 
 def read(settings: Settings, reader: RefusalReader) -> Lists:
