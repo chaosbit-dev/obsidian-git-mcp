@@ -247,3 +247,20 @@ def test_the_audit_line_never_carries_old_or_new(
 
     assert "ZZQQ-secret-new" not in caplog.text
     assert "See [[Alpha]]" not in caplog.text
+
+
+# @spec VAULT-TOOL-015
+def test_failing_calls_never_log_old_or_new(
+    service: VaultService, remote: Remote, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    rev = blob(remote, "notes/Gamma.md")
+    beta = blob(remote, "ideas/Beta.md")
+
+    fails("not_found", service, "notes/Gamma.md", rev, "ABSENT-old-text", "ZZQQ-new-one")
+    fails("ambiguous", service, "ideas/Beta.md", beta, "## Dup", "ZZQQ-new-two")
+    fails("refused_guard", service, "notes/Gamma.md", rev, "# Gamma", f"ZZQQ-{GUARD_WORD}")
+
+    assert "ABSENT-old-text" not in caplog.text
+    assert "ZZQQ" not in caplog.text
+    assert "## Dup" not in caplog.text
