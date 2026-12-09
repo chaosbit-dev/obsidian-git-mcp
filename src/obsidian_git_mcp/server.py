@@ -248,7 +248,10 @@ def build_app(
             "the value). Returns total, the commit answered from, and one page of notes "
             "(path, name, frontmatter, revision, up to three matching lines), ordered by "
             "number of matching terms then path. limit is capped at 100. The trash is left "
-            "out unless named as the folder."
+            "out unless named as the folder. `modified_since` keeps notes last committed at or "
+            "after that instant (no zone means UTC); `has_fields` keeps notes whose parsed "
+            "frontmatter holds every named key, even with a null value; `missing_fields` keeps "
+            "notes whose parsed frontmatter holds none of them. All filters apply together."
         ),
     )
     async def search_notes(
@@ -258,12 +261,23 @@ def build_app(
         fields: dict[str, Any] | None = None,
         limit: int = 25,
         page: int = 1,
+        modified_since: datetime | None = None,
+        has_fields: list[str] | None = None,
+        missing_fields: list[str] | None = None,
     ) -> CallToolResult:
         return await run(
             ctx,
             "search_notes",
             lambda who: service.search_notes(
-                who, query=query, folder=folder, fields=fields, limit=limit, page=page
+                who,
+                query=query,
+                folder=folder,
+                fields=fields,
+                limit=limit,
+                page=page,
+                modified_since=modified_since,
+                has_fields=has_fields,
+                missing_fields=missing_fields,
             ),
         )
 
@@ -289,7 +303,10 @@ def build_app(
             "Path, name, frontmatter and revision of each note, optionally narrowed to a folder "
             "and to frontmatter values, most recently changed first. Returns total and the "
             "commit answered from with every page. limit is capped at 500. The trash is left "
-            "out unless named as the folder."
+            "out unless named as the folder. `modified_since` keeps notes last committed at or "
+            "after that instant (no zone means UTC); `has_fields` keeps notes whose parsed "
+            "frontmatter holds every named key, even with a null value; `missing_fields` keeps "
+            "notes whose parsed frontmatter holds none of them. All filters apply together."
         ),
     )
     async def list_notes(
@@ -298,12 +315,22 @@ def build_app(
         fields: dict[str, Any] | None = None,
         limit: int = 100,
         page: int = 1,
+        modified_since: datetime | None = None,
+        has_fields: list[str] | None = None,
+        missing_fields: list[str] | None = None,
     ) -> CallToolResult:
         return await run(
             ctx,
             "list_notes",
             lambda who: service.list_notes(
-                who, folder=folder, fields=fields, limit=limit, page=page
+                who,
+                folder=folder,
+                fields=fields,
+                limit=limit,
+                page=page,
+                modified_since=modified_since,
+                has_fields=has_fields,
+                missing_fields=missing_fields,
             ),
         )
 

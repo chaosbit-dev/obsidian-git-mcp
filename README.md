@@ -15,7 +15,11 @@ Status: under construction.
 
 Read tools, offered to every caller:
 
-- `search_notes`, `read_note`, `list_notes`: find and read notes.
+- `search_notes`, `read_note`, `list_notes`: find and read notes. `search_notes` and
+  `list_notes` also take `modified_since` (keep notes last committed at or after that instant; no
+  zone means UTC), `has_fields` (keep notes whose parsed frontmatter holds every named key, even
+  with a null value) and `missing_fields` (keep notes whose parsed frontmatter holds none of
+  them). They combine with `query`, `folder` and `fields`, and `total` counts after every filter.
 - `recent_changes(since?, caller?, folder?, limit=50, page=1)`: the commits that changed notes, newest first. Each entry has the commit id, UTC time, caller, verb (null for a commit not made by this server), paths and a per-path diff stat; never a body or a diff. Returns `total` and `page`; `limit` is capped at 200.
 - `note_history(note, limit=50, page=1)`: the same entries for the commits that touched one note (resolved as `read_note` does), following renames.
 

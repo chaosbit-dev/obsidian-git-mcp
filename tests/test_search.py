@@ -1,4 +1,4 @@
-"""search_notes and list_notes (VAULT-SEARCH-001..008), against the seeded vault.
+"""search_notes and list_notes (VAULT-SEARCH-001..012), against the seeded vault.
 
 Resolvable notes in SEED (13): README.md, ideas/README.md, notes/README.md, ideas/Alpha.md,
 ideas/Beta.md, notes/Gamma.md, ideas/Twin.md, notes/Twin.md, Deep.md, ideas/sub/Deep.md,
@@ -10,15 +10,26 @@ changes the remote from the Mac advances the clock past the freshness window bef
 
 from __future__ import annotations
 
+import datetime
+import logging
+import time
 from typing import TYPE_CHECKING, Any
 
+import httpx2
+import pytest
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+from obsidian_git_mcp.server import build_app
 from obsidian_git_mcp.service import VaultService
-from tests.conftest import OWNER, READER, SEED, git, make_settings
+from tests.conftest import HOST, OWNER, OWNER_EMAIL, READER, SEED, git, make_settings
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
-    from tests.conftest import Clock, FakeRefusals, FakeTokens, Remote
+    from obsidian_git_mcp.config import Settings
+    from tests.conftest import AccessKeys, Clock, FakeRefusals, FakeTokens, Remote
 
 RESOLVABLE = sorted(p for p in SEED if not p.startswith("."))
 PAST_FRESHNESS = 60.0
@@ -450,3 +461,273 @@ def test_list_limit_is_capped_at_500(service: VaultService, remote: Remote, cloc
     result = service.list_notes(OWNER, limit=10_000)
     assert len(result["notes"]) == 500
     assert result["total"] == 495 + len(RESOLVABLE)
+
+
+# --- VAULT-SEARCH-009..012: modified_since, has_fields, missing_fields ----------------------
+
+T0 = "2030-01-01T00:00:00Z"
+AT_T0 = datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC)
+T0_PLUS = "2030-01-02T00:00:00Z"
+
+
+def two_edits(remote: Remote, clock: Clock) -> None:
+    """Gamma committed exactly at T0, Beta a day later; every other note is committed 'now'."""
+    mac_commit_at(remote, {"notes/Gamma.md": "# Gamma\n\nedited\n"}, T0, "g")
+    mac_commit_at(remote, {"ideas/Beta.md": "# Beta\n\nedited\n"}, T0_PLUS, "b")
+    clock.advance(PAST_FRESHNESS)
+
+
+# @spec VAULT-SEARCH-009
+def test_modified_since_keeps_notes_at_or_after_the_instant(
+    service: VaultService, remote: Remote, clock: Clock
+) -> None:
+    two_edits(remote, clock)
+    assert paths(service.list_notes(OWNER, modified_since=AT_T0)) == [
+        "ideas/Beta.md",
+        "notes/Gamma.md",
+    ]
+    assert paths(service.search_notes(OWNER, modified_since=AT_T0)) == [
+        "ideas/Beta.md",
+        "notes/Gamma.md",
+    ]
+    after = AT_T0 + datetime.timedelta(seconds=1)
+    assert paths(service.list_notes(OWNER, modified_since=after)) == ["ideas/Beta.md"]
+    assert paths(service.search_notes(OWNER, modified_since=after)) == ["ideas/Beta.md"]
+
+
+@pytest.fixture
+def non_utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A local zone five hours behind UTC, so a naive value read as local time would differ."""
+    monkeypatch.setenv("TZ", "EST5")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+# @spec VAULT-SEARCH-009
+def test_modified_since_reads_a_naive_value_as_utc(
+    service: VaultService, remote: Remote, clock: Clock, non_utc_zone: None
+) -> None:
+    two_edits(remote, clock)
+    # Read as local time (UTC-5) this would be 05:00 UTC and keep Gamma and Beta; as UTC it
+    # is after Gamma's commit.
+    naive = datetime.datetime(2030, 1, 1, 0, 0, 1)
+    assert paths(service.list_notes(OWNER, modified_since=naive)) == ["ideas/Beta.md"]
+    assert paths(service.search_notes(OWNER, modified_since=naive)) == ["ideas/Beta.md"]
+    exact = datetime.datetime(2030, 1, 1)
+    assert paths(service.list_notes(OWNER, modified_since=exact)) == [
+        "ideas/Beta.md",
+        "notes/Gamma.md",
+    ]
+    assert paths(service.search_notes(OWNER, modified_since=exact)) == [
+        "ideas/Beta.md",
+        "notes/Gamma.md",
+    ]
+
+
+# @spec VAULT-SEARCH-009
+def test_modified_since_in_the_far_future_matches_nothing(service: VaultService) -> None:
+    far = datetime.datetime(2999, 1, 1, tzinfo=datetime.UTC)
+    assert service.list_notes(OWNER, modified_since=far)["total"] == 0
+    assert service.search_notes(OWNER, modified_since=far)["total"] == 0
+
+
+async def tool_call(
+    settings: Settings,
+    service: VaultService,
+    access_keys: AccessKeys,
+    tool: str,
+    args: dict[str, Any],
+) -> Any:
+    app = build_app(settings, service, access_transport=access_keys.transport())
+    headers = {"Cf-Access-Jwt-Assertion": access_keys.token(OWNER_EMAIL)}
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url=f"https://{HOST}", headers=headers
+        ) as http,
+        Client(
+            streamable_http_client(f"https://{HOST}/mcp", http_client=http), mode="legacy"
+        ) as client,
+    ):
+        return await client.call_tool(tool, args)
+
+
+# @spec VAULT-SEARCH-009
+async def test_modified_since_date_only_is_read_as_midnight_utc(
+    settings: Settings,
+    service: VaultService,
+    access_keys: AccessKeys,
+    remote: Remote,
+    clock: Clock,
+) -> None:
+    two_edits(remote, clock)
+    result = await tool_call(
+        settings, service, access_keys, "list_notes", {"modified_since": "2030-01-02"}
+    )
+    assert not result.is_error
+    assert [n["path"] for n in result.structured_content["notes"]] == ["ideas/Beta.md"]
+    result = await tool_call(
+        settings, service, access_keys, "search_notes", {"modified_since": "2030-01-02"}
+    )
+    assert not result.is_error
+    assert [n["path"] for n in result.structured_content["notes"]] == ["ideas/Beta.md"]
+
+
+# @spec VAULT-SEARCH-009
+async def test_modified_since_malformed_is_rejected_before_the_call(
+    settings: Settings,
+    service: VaultService,
+    access_keys: AccessKeys,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reached(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the service was called")
+
+    monkeypatch.setattr(service, "list_notes", reached)
+    monkeypatch.setattr(service, "search_notes", reached)
+    for tool in ("search_notes", "list_notes"):
+        result = await tool_call(
+            settings, service, access_keys, tool, {"modified_since": "not-a-date"}
+        )
+        assert result.is_error
+        assert "notes" not in (result.structured_content or {})
+        assert "modified_since" in str(result.content[0].text if result.content else "")
+
+
+# @spec VAULT-SEARCH-010
+def test_has_fields_matches_a_null_valued_key(
+    service: VaultService, remote: Remote, clock: Clock
+) -> None:
+    mac_commit_at(remote, {"ideas/Null.md": "---\nissue:\n---\n# Null\n"}, T0, "n")
+    clock.advance(PAST_FRESHNESS)
+    for result in (
+        service.list_notes(OWNER, has_fields=["issue"]),
+        service.search_notes(OWNER, has_fields=["issue"]),
+    ):
+        assert paths(result) == ["ideas/Null.md"]
+    assert paths(service.list_notes(OWNER, has_fields=["status", "priority"])) == [
+        "ideas/Alpha.md"
+    ]
+    assert paths(service.list_notes(OWNER, has_fields=["status", "issue"])) == []
+
+
+# @spec VAULT-SEARCH-010
+def test_has_fields_keys_are_exact_and_case_sensitive(service: VaultService) -> None:
+    assert paths(service.list_notes(OWNER, has_fields=["Status"])) == []
+    assert paths(service.list_notes(OWNER, has_fields=["status"])) == [
+        "ideas/Alpha.md",
+        "notes/Gamma.md",
+    ]
+
+
+# @spec VAULT-SEARCH-011
+def test_missing_fields_keeps_parsed_notes_holding_none_of_the_keys(
+    service: VaultService,
+) -> None:
+    # A note with no frontmatter block parses as an empty mapping, so it holds none of the keys.
+    expected = [p for p in RESOLVABLE if p not in {"ideas/Alpha.md", "ideas/Broken.md"}]
+    assert paths(service.list_notes(OWNER, missing_fields=["priority"])) == expected
+    assert paths(service.search_notes(OWNER, missing_fields=["priority"])) == expected
+    assert paths(service.list_notes(OWNER, missing_fields=["status", "n"])) == [
+        p for p in expected if p != "notes/Gamma.md"
+    ]
+
+
+# @spec VAULT-SEARCH-010, VAULT-SEARCH-011
+def test_unparsed_frontmatter_is_excluded_from_both_presence_filters(
+    service: VaultService,
+) -> None:
+    assert "ideas/Broken.md" not in paths(service.list_notes(OWNER, missing_fields=["nope"]))
+    assert "ideas/Broken.md" not in paths(service.search_notes(OWNER, missing_fields=["nope"]))
+    assert "ideas/Broken.md" not in paths(service.list_notes(OWNER, has_fields=["status"]))
+    assert "ideas/Broken.md" not in paths(service.search_notes(OWNER, has_fields=["status"]))
+    assert "ideas/Broken.md" in paths(service.list_notes(OWNER))
+
+
+# @spec VAULT-SEARCH-012
+def test_every_filter_applies_together_and_total_counts_after_them(
+    service: VaultService, remote: Remote, clock: Clock
+) -> None:
+    def note(extra: str) -> str:
+        return f"---\nstatus: idea\npriority: P1\n{extra}---\n# N\n\nmarker\n"
+
+    mac_commit_at(remote, {"ideas/Old.md": note("")}, "2029-01-01T00:00:00Z", "old")
+    mac_commit_at(
+        remote,
+        {
+            "ideas/Match.md": note(""),
+            "notes/OutFolder.md": note(""),
+            "ideas/OtherStatus.md": note("").replace("status: idea", "status: other"),
+            "ideas/HasTags.md": note("tags: [a]\n"),
+            "ideas/NoPriority.md": note("").replace("priority: P1\n", ""),
+        },
+        T0,
+        "set",
+    )
+    clock.advance(PAST_FRESHNESS)
+    args: dict[str, Any] = {
+        "folder": "ideas",
+        "fields": {"status": "idea"},
+        "modified_since": AT_T0,
+        "has_fields": ["priority"],
+        "missing_fields": ["tags"],
+    }
+    listed = service.list_notes(OWNER, **args)
+    searched = service.search_notes(OWNER, query="marker", **args)
+    assert paths(listed) == paths(searched) == ["ideas/Match.md"]
+    assert listed["total"] == searched["total"] == 1
+    # Dropping any one filter lets exactly its own failing note back in.
+    dropped = {
+        "folder": "notes/OutFolder.md",
+        "fields": "ideas/OtherStatus.md",
+        "modified_since": "ideas/Old.md",
+        "has_fields": "ideas/NoPriority.md",
+        "missing_fields": "ideas/HasTags.md",
+    }
+    for name, extra in dropped.items():
+        loosened = {**args, name: None}
+        result = service.search_notes(OWNER, query="marker", **loosened)
+        assert paths(result) == sorted(["ideas/Match.md", extra]), name
+        assert result["total"] == 2, name
+    # Paging does not change the total.
+    wide = service.list_notes(OWNER, modified_since=AT_T0, limit=1)
+    assert len(wide["notes"]) == 1
+    assert wide["total"] == 5
+
+
+# @spec VAULT-SEARCH-009, VAULT-SEARCH-010, VAULT-SEARCH-011, VAULT-SEARCH-012
+def test_without_the_new_filters_both_tools_are_unchanged(service: VaultService) -> None:
+    assert paths(service.list_notes(OWNER)) == RESOLVABLE
+    assert service.list_notes(OWNER)["total"] == len(RESOLVABLE)
+    assert service.search_notes(OWNER)["total"] == len(RESOLVABLE)
+    assert (
+        paths(service.list_notes(OWNER, modified_since=None, has_fields=None, missing_fields=None))
+        == RESOLVABLE
+    )
+    assert service.list_notes(OWNER, has_fields=[], missing_fields=[])["total"] == len(RESOLVABLE)
+
+
+# @spec VAULT-AUDIT-002
+def test_filter_values_never_reach_a_log_line(
+    service: VaultService, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    marker = "zzfilterkeyzz"
+    since = datetime.datetime(2031, 3, 4, 5, 6, 7, tzinfo=datetime.UTC)
+    service.list_notes(
+        OWNER, modified_since=since, has_fields=[marker], missing_fields=[marker + "2"]
+    )
+    service.search_notes(
+        OWNER,
+        query="alpha",
+        modified_since=since,
+        has_fields=[marker],
+        missing_fields=[marker + "2"],
+    )
+    logged = "\n".join(r.getMessage() + repr(vars(r)) for r in caplog.records)
+    assert logged
+    assert marker not in logged
+    assert "2031-03-04" not in logged
+    assert "03-04T05:06" not in logged
