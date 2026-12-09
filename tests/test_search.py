@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import datetime
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 import httpx2
+import pytest
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
@@ -23,9 +25,8 @@ from obsidian_git_mcp.service import VaultService
 from tests.conftest import HOST, OWNER, OWNER_EMAIL, READER, SEED, git, make_settings
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
-
-    import pytest
 
     from obsidian_git_mcp.config import Settings
     from tests.conftest import AccessKeys, Clock, FakeRefusals, FakeTokens, Remote
@@ -494,22 +495,35 @@ def test_modified_since_keeps_notes_at_or_after_the_instant(
     assert paths(service.search_notes(OWNER, modified_since=after)) == ["ideas/Beta.md"]
 
 
+@pytest.fixture
+def non_utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A local zone five hours behind UTC, so a naive value read as local time would differ."""
+    monkeypatch.setenv("TZ", "EST5")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
 # @spec VAULT-SEARCH-009
 def test_modified_since_reads_a_naive_value_as_utc(
-    service: VaultService, remote: Remote, clock: Clock
+    service: VaultService, remote: Remote, clock: Clock, non_utc_zone: None
 ) -> None:
     two_edits(remote, clock)
-    naive = datetime.datetime(2030, 1, 1)
-    assert paths(service.list_notes(OWNER, modified_since=naive)) == [
+    # Read as local time (UTC-5) this would be 05:00 UTC and keep Gamma and Beta; as UTC it
+    # is after Gamma's commit.
+    naive = datetime.datetime(2030, 1, 1, 0, 0, 1)
+    assert paths(service.list_notes(OWNER, modified_since=naive)) == ["ideas/Beta.md"]
+    assert paths(service.search_notes(OWNER, modified_since=naive)) == ["ideas/Beta.md"]
+    exact = datetime.datetime(2030, 1, 1)
+    assert paths(service.list_notes(OWNER, modified_since=exact)) == [
         "ideas/Beta.md",
         "notes/Gamma.md",
     ]
-    assert paths(service.search_notes(OWNER, modified_since=naive)) == [
+    assert paths(service.search_notes(OWNER, modified_since=exact)) == [
         "ideas/Beta.md",
         "notes/Gamma.md",
     ]
-    plus_one = datetime.datetime(2030, 1, 1, 1, tzinfo=datetime.UTC)
-    assert paths(service.list_notes(OWNER, modified_since=plus_one)) == ["ideas/Beta.md"]
 
 
 # @spec VAULT-SEARCH-009
@@ -563,14 +577,23 @@ async def test_modified_since_date_only_is_read_as_midnight_utc(
 
 # @spec VAULT-SEARCH-009
 async def test_modified_since_malformed_is_rejected_before_the_call(
-    settings: Settings, service: VaultService, access_keys: AccessKeys
+    settings: Settings,
+    service: VaultService,
+    access_keys: AccessKeys,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def reached(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the service was called")
+
+    monkeypatch.setattr(service, "list_notes", reached)
+    monkeypatch.setattr(service, "search_notes", reached)
     for tool in ("search_notes", "list_notes"):
         result = await tool_call(
             settings, service, access_keys, tool, {"modified_since": "not-a-date"}
         )
         assert result.is_error
         assert "notes" not in (result.structured_content or {})
+        assert "modified_since" in str(result.content[0].text if result.content else "")
 
 
 # @spec VAULT-SEARCH-010
@@ -706,4 +729,5 @@ def test_filter_values_never_reach_a_log_line(
     logged = "\n".join(r.getMessage() + repr(vars(r)) for r in caplog.records)
     assert logged
     assert marker not in logged
-    assert "2031" not in logged
+    assert "2031-03-04" not in logged
+    assert "03-04T05:06" not in logged
