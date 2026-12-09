@@ -351,6 +351,7 @@ class VaultService:
 
     # @spec VAULT-SEARCH-001, VAULT-SEARCH-002, VAULT-SEARCH-003, VAULT-SEARCH-004
     # @spec VAULT-SEARCH-005, VAULT-SEARCH-006, VAULT-SEARCH-008, VAULT-CLONE-008
+    # @spec VAULT-SEARCH-009, VAULT-SEARCH-010, VAULT-SEARCH-011, VAULT-SEARCH-012
     def search_notes(
         self,
         caller: Identity,
@@ -359,6 +360,9 @@ class VaultService:
         fields: Fields | None = None,
         limit: int = 25,
         page: int = 1,
+        modified_since: datetime.datetime | None = None,
+        has_fields: list[str] | None = None,
+        missing_fields: list[str] | None = None,
     ) -> Result:
         """`{"notes": [{path, name, frontmatter, revision, lines}], "total", "commit"}`."""
 
@@ -367,7 +371,10 @@ class VaultService:
             with self._lock:
                 snap = self._read()
                 scored: list[tuple[int, str, dict[str, Any]]] = []
-                for path in self._candidates(snap, folder, fields):
+                pool = self._candidates(
+                    snap, folder, fields, modified_since, has_fields, missing_fields
+                )
+                for path in pool:
                     text = snap.text(path)
                     haystack = (name_of(path) + "\n" + text).casefold()
                     if not all(t in haystack for t in terms):
@@ -422,6 +429,7 @@ class VaultService:
 
     # @spec VAULT-SEARCH-002, VAULT-SEARCH-003, VAULT-SEARCH-005, VAULT-SEARCH-007
     # @spec VAULT-SEARCH-008, VAULT-CLONE-008
+    # @spec VAULT-SEARCH-009, VAULT-SEARCH-010, VAULT-SEARCH-011, VAULT-SEARCH-012
     def list_notes(
         self,
         caller: Identity,
@@ -429,14 +437,19 @@ class VaultService:
         fields: Fields | None = None,
         limit: int = 100,
         page: int = 1,
+        modified_since: datetime.datetime | None = None,
+        has_fields: list[str] | None = None,
+        missing_fields: list[str] | None = None,
     ) -> Result:
         """`{"notes": [{path, name, frontmatter, revision}], "total", "commit"}`."""
 
         def body() -> _Outcome:
             with self._lock:
                 snap = self._read()
-                matching = self._candidates(snap, folder, fields)
                 times = self.repo.last_change_times()
+                matching = self._candidates(
+                    snap, folder, fields, modified_since, has_fields, missing_fields, times
+                )
                 ordered = sorted(matching, key=lambda p: (-times.get(snap.repo_path(p), 0), p))
                 notes = _page([self._note_entry(snap, p) for p in ordered], limit, page, LIST_CAP)
                 result = {"notes": notes, "total": len(ordered), "commit": snap.commit}
@@ -556,21 +569,44 @@ class VaultService:
         returned = list(dict.fromkeys(p for e in shown for p in e["paths"]))
         return result, returned, len(shown), None
 
-    def _candidates(self, snap: Snapshot, folder: str | None, fields: Fields | None) -> list[str]:
+    def _candidates(
+        self,
+        snap: Snapshot,
+        folder: str | None,
+        fields: Fields | None,
+        modified_since: datetime.datetime | None = None,
+        has_fields: list[str] | None = None,
+        missing_fields: list[str] | None = None,
+        times: Mapping[str, int] | None = None,
+    ) -> list[str]:
         folder = (folder or "").strip("/")
         if folder and under(folder, snap.trash):
             pool = [p for p in snap.notes if under(p, folder)]
         else:
             pool = [p for p in snap.resolvable if under(p, folder)]
-        if not fields:
+        if modified_since is not None:
+            if times is None:
+                times = self.repo.last_change_times()
+            floor = (
+                modified_since
+                if modified_since.tzinfo
+                else modified_since.replace(tzinfo=datetime.UTC)
+            ).timestamp()
+            pool = [p for p in pool if times.get(snap.repo_path(p), 0) >= floor]
+        if not (fields or has_fields or missing_fields):
             return pool
         kept = []
         for path in pool:
             fm, unparsed, _ = frontmatter.read(snap.text(path))
             if unparsed or not isinstance(fm, dict):
                 continue
-            if all(_field_matches(fm, k, v) for k, v in fields.items()):
-                kept.append(path)
+            if fields and not all(_field_matches(fm, k, v) for k, v in fields.items()):
+                continue
+            if has_fields and not all(k in fm for k in has_fields):
+                continue
+            if missing_fields and any(k in fm for k in missing_fields):
+                continue
+            kept.append(path)
         return kept
 
     def _note_entry(self, snap: Snapshot, path: str) -> dict[str, Any]:
