@@ -554,6 +554,11 @@ async def test_modified_since_date_only_is_read_as_midnight_utc(
     )
     assert not result.is_error
     assert [n["path"] for n in result.structured_content["notes"]] == ["ideas/Beta.md"]
+    result = await tool_call(
+        settings, service, access_keys, "search_notes", {"modified_since": "2030-01-02"}
+    )
+    assert not result.is_error
+    assert [n["path"] for n in result.structured_content["notes"]] == ["ideas/Beta.md"]
 
 
 # @spec VAULT-SEARCH-009
@@ -614,6 +619,7 @@ def test_unparsed_frontmatter_is_excluded_from_both_presence_filters(
     assert "ideas/Broken.md" not in paths(service.list_notes(OWNER, missing_fields=["nope"]))
     assert "ideas/Broken.md" not in paths(service.search_notes(OWNER, missing_fields=["nope"]))
     assert "ideas/Broken.md" not in paths(service.list_notes(OWNER, has_fields=["status"]))
+    assert "ideas/Broken.md" not in paths(service.search_notes(OWNER, has_fields=["status"]))
     assert "ideas/Broken.md" in paths(service.list_notes(OWNER))
 
 
@@ -621,8 +627,22 @@ def test_unparsed_frontmatter_is_excluded_from_both_presence_filters(
 def test_every_filter_applies_together_and_total_counts_after_them(
     service: VaultService, remote: Remote, clock: Clock
 ) -> None:
-    mac_commit_at(remote, {"ideas/Alpha.md": SEED["ideas/Alpha.md"] + "\nnew\n"}, T0, "a")
-    mac_commit_at(remote, {"notes/Gamma.md": SEED["notes/Gamma.md"] + "\nnew\n"}, T0, "g")
+    def note(extra: str) -> str:
+        return f"---\nstatus: idea\npriority: P1\n{extra}---\n# N\n\nmarker\n"
+
+    mac_commit_at(remote, {"ideas/Old.md": note("")}, "2029-01-01T00:00:00Z", "old")
+    mac_commit_at(
+        remote,
+        {
+            "ideas/Match.md": note(""),
+            "notes/OutFolder.md": note(""),
+            "ideas/OtherStatus.md": note("").replace("status: idea", "status: other"),
+            "ideas/HasTags.md": note("tags: [a]\n"),
+            "ideas/NoPriority.md": note("").replace("priority: P1\n", ""),
+        },
+        T0,
+        "set",
+    )
     clock.advance(PAST_FRESHNESS)
     args: dict[str, Any] = {
         "folder": "ideas",
@@ -632,17 +652,26 @@ def test_every_filter_applies_together_and_total_counts_after_them(
         "missing_fields": ["tags"],
     }
     listed = service.list_notes(OWNER, **args)
-    searched = service.search_notes(OWNER, query="alpha", **args)
-    assert paths(listed) == paths(searched) == ["ideas/Alpha.md"]
+    searched = service.search_notes(OWNER, query="marker", **args)
+    assert paths(listed) == paths(searched) == ["ideas/Match.md"]
     assert listed["total"] == searched["total"] == 1
-    # Drop one filter at a time: each one is doing work.
-    assert service.list_notes(OWNER, **{**args, "folder": None})["total"] == 1
-    assert service.list_notes(OWNER, **{**args, "has_fields": ["tags"]})["total"] == 0
-    assert service.search_notes(OWNER, query="zzznomatch", **args)["total"] == 0
+    # Dropping any one filter lets exactly its own failing note back in.
+    dropped = {
+        "folder": "notes/OutFolder.md",
+        "fields": "ideas/OtherStatus.md",
+        "modified_since": "ideas/Old.md",
+        "has_fields": "ideas/NoPriority.md",
+        "missing_fields": "ideas/HasTags.md",
+    }
+    for name, extra in dropped.items():
+        loosened = {**args, name: None}
+        result = service.search_notes(OWNER, query="marker", **loosened)
+        assert paths(result) == sorted(["ideas/Match.md", extra]), name
+        assert result["total"] == 2, name
     # Paging does not change the total.
     wide = service.list_notes(OWNER, modified_since=AT_T0, limit=1)
     assert len(wide["notes"]) == 1
-    assert wide["total"] == 2
+    assert wide["total"] == 5
 
 
 # @spec VAULT-SEARCH-009, VAULT-SEARCH-010, VAULT-SEARCH-011, VAULT-SEARCH-012
