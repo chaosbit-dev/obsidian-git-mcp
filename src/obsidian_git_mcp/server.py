@@ -31,7 +31,14 @@ if TYPE_CHECKING:
     from obsidian_git_mcp.service import Result, VaultService
 
 READ_TOOLS = ("search_notes", "read_note", "list_notes", "recent_changes", "note_history")
-WRITE_TOOLS = ("create_note", "append_to_note", "edit_note", "move_note", "delete_note")
+WRITE_TOOLS = (
+    "create_note",
+    "append_to_note",
+    "edit_note",
+    "replace_in_note",
+    "move_note",
+    "delete_note",
+)
 ARCHIVE_TOOL = "archive_note"
 UNKNOWN_TOOL = "(unknown)"
 
@@ -413,6 +420,27 @@ def build_app(
             lambda who: service.edit_note(
                 who, note, revision, body=body, section=section, fields=fields
             ),
+        )
+
+    # @spec VAULT-TOOL-014, VAULT-TOOL-015, VAULT-WRITE-003
+    @mcp.tool(
+        name="replace_in_note",
+        title="Replace text in a note",
+        annotations=CHANGING,
+        description=(
+            "Replaces the one exact occurrence of `old` in the body with `new`. `revision` must "
+            "be the note's current revision. Fails `not_found` if `old` is empty or absent, "
+            "`ambiguous` with the match count if it occurs more than once. Frontmatter is "
+            "untouched. Returns path, new revision and commit."
+        ),
+    )
+    async def replace_in_note(
+        ctx: Context[Any, Any], note: str, revision: str, old: str, new: str
+    ) -> CallToolResult:
+        return await run(
+            ctx,
+            "replace_in_note",
+            lambda who: service.replace_in_note(who, note, revision, old, new),
         )
 
     @mcp.tool(
