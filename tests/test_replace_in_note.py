@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from obsidian_git_mcp.errors import VaultError
-from obsidian_git_mcp.service import VaultService
+from obsidian_git_mcp.service import AUDIT_LOGGER, VaultService
 from tests.conftest import GUARD_WORD, OWNER, SEED, git, make_settings
 
 if TYPE_CHECKING:
@@ -134,6 +134,7 @@ def test_absent_old_is_not_found_and_changes_nothing(
 
 # @spec VAULT-TOOL-014, VAULT-TOOL-015
 def test_old_only_in_frontmatter_is_not_found(service: VaultService, remote: Remote) -> None:
+    assert "status: reference" not in SEED["notes/Gamma.md"].split("---\n", 2)[2]
     fails(
         "not_found",
         service,
@@ -236,7 +237,7 @@ def test_a_path_outside_the_vault_is_confinement(service: VaultService) -> None:
     fails("confinement", service, "../outside.md", "0" * 40, "a", "b")
 
 
-# @spec VAULT-TOOL-014
+# @spec VAULT-AUDIT-002
 def test_the_audit_line_never_carries_old_or_new(
     service: VaultService, remote: Remote, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -245,11 +246,12 @@ def test_the_audit_line_never_carries_old_or_new(
 
     service.replace_in_note(OWNER, "notes/Gamma.md", rev, "See [[Alpha]]", "ZZQQ-secret-new")
 
+    assert [r for r in caplog.records if r.name == AUDIT_LOGGER], "no audit line was written"
     assert "ZZQQ-secret-new" not in caplog.text
     assert "See [[Alpha]]" not in caplog.text
 
 
-# @spec VAULT-TOOL-015
+# @spec VAULT-AUDIT-002
 def test_failing_calls_never_log_old_or_new(
     service: VaultService, remote: Remote, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -261,6 +263,7 @@ def test_failing_calls_never_log_old_or_new(
     fails("ambiguous", service, "ideas/Beta.md", beta, "## Dup", "ZZQQ-new-two")
     fails("refused_guard", service, "notes/Gamma.md", rev, "# Gamma", f"ZZQQ-{GUARD_WORD}")
 
+    assert len([r for r in caplog.records if r.name == AUDIT_LOGGER]) == 3
     assert "ABSENT-old-text" not in caplog.text
     assert "ZZQQ" not in caplog.text
     assert "## Dup" not in caplog.text
