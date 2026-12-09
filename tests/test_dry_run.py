@@ -444,3 +444,40 @@ def test_a_read_after_dry_runs_sees_only_committed_content(
     assert "dry text" not in json.dumps(res)
     assert not (Path(service.settings.workdir) / "x").exists()
     assert SEED["ideas/Beta.md"].split("\n")[0] in json.dumps(res)
+
+
+# @spec VAULT-DRY-002
+def test_diff_keeps_unicode_as_committed_and_survives_invalid_bytes(
+    service: VaultService, remote: Remote
+) -> None:
+    nfd = "café\n"  # decomposed: must not be normalised in the diff
+    remote.mac_commit({"uni.md": nfd})
+    tip = remote.head()
+    res = service.append_to_note(OWNER, "uni.md", "more", dry_run=True)
+    assert res["files"][0]["diff"].count("café") == 1
+    (remote.mac / "raw.md").write_bytes(b"bad \xff byte\n")
+    git(remote.mac, "add", "raw.md")
+    git(remote.mac, "commit", "-q", "-m", "raw")
+    git(remote.mac, "push", "-q", "origin", remote.branch)
+    res = service.append_to_note(OWNER, "raw.md", "more", dry_run=True)
+    json.dumps(res)  # a response must always serialise
+    assert tip != remote.head()
+
+
+# @spec VAULT-DRY-002
+def test_dry_run_predicts_the_real_delete_and_archive(
+    service: VaultService, remote: Remote
+) -> None:
+    rev = blob(remote, "notes/Gamma.md")
+    dry = service.archive_note(OWNER, "notes/Gamma.md", rev, {"status": "x"}, dry_run=True)
+    real = service.archive_note(OWNER, "notes/Gamma.md", rev, {"status": "x"})
+    assert dry["path"] == real["path"]
+    assert dry["also_changed"] == real["also_changed"]
+    assert dry["revision"] == rev
+    assert real["revision"] == blob(remote, real["path"])
+    rev = blob(remote, "ideas/Beta.md")
+    dry = service.delete_note(OWNER, "ideas/Beta.md", rev, dry_run=True)
+    real = service.delete_note(OWNER, "ideas/Beta.md", rev)
+    assert dry["also_changed"] == real["also_changed"]
+    assert dry["revision"] == rev
+    assert real["revision"] == blob(remote, real["path"])

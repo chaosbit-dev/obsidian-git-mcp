@@ -1206,6 +1206,7 @@ class VaultService:
         if noted in snap.entries:
             revision = snap.oid(noted)
         result: Result = {
+            **plan.extra,
             "dry_run": True,
             "changed": changed,
             "path": _clean(plan.target),
@@ -1214,7 +1215,6 @@ class VaultService:
             "also_changed": [_clean(p) for p in plan.also_changed] if changed else [],
             "files": self._dry_files(snap, plan) if changed else [],
             "verdict": {"guard": "ok", "size": "ok"},
-            **plan.extra,
         }
         if not changed:
             result["note"] = "nothing would change, so no commit was made"
@@ -1255,7 +1255,7 @@ class VaultService:
             else:
                 old = snap.text(old_path) if old_path in snap.entries else ""
                 diff = _unified(path, old_path, old, new_text)
-            diff = _clean(diff)
+            diff = _clean(diff)  # only re-spells bytes that are not UTF-8, as for any response
             room = min(DRY_FILE_CAP, budget)
             if len(diff) > room:
                 diff = diff[:room]
