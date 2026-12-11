@@ -554,8 +554,9 @@ def build_app(
             "Makes one new commit that undoes one commit this server made (`commit`: a full id "
             "or an unambiguous prefix, as recent_changes and note_history show), restoring each "
             "path it changed and deleting a path it created. Refused if a later commit changed "
-            "any of those paths. Returns the new commit, the reverted commit and the paths "
-            "changed; it has no path or revision. "
+            "any of those paths, or if the commit changed a file mode, a link or a submodule. "
+            "Returns the new commit, the reverted commit and the paths changed; it has no "
+            "path or revision. "
             "`dry_run: true` returns the unified diff of every file it would restore, create "
             "or delete, and the guard and size verdict, and changes nothing."
         ),

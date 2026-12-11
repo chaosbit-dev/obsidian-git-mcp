@@ -169,23 +169,16 @@ def test_an_unknown_or_malformed_commit_is_not_found(
 
 
 # @spec VAULT-REVERT-001
-def test_a_commit_off_the_branch_is_not_found(service: VaultService, remote: Remote) -> None:
-    git(remote.mac, "checkout", "-q", "-b", "side")
-    (remote.mac / "Side.md").write_text("# Side\n")
-    git(remote.mac, "add", "Side.md")
-    git(
-        remote.mac,
-        "commit",
-        "-q",
-        "-m",
-        f"vault: create Side.md\n\nVault-Caller: {OWNER_EMAIL}\n",
-    )
-    side = git(remote.mac, "rev-parse", "HEAD").strip()
-    git(remote.mac, "push", "-q", "origin", "side")
-    git(remote.mac, "checkout", "-q", "main")
-    service.read_note(OWNER, "ideas/Beta.md")
+def test_a_commit_the_clone_holds_but_the_branch_lost_is_not_found(
+    service: VaultService, remote: Remote
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    remote.force_push_rewrite()  # the amended tip replaces the server's commit
 
-    fails(service, side, "not_found")
+    fails(service, commit, "not_found")
+
+    # the object is still in the clone, so it was the branch check that refused it
+    assert service.repo.commit_candidates(commit[:10]) == [commit]
 
 
 # @spec VAULT-REVERT-001, VAULT-ERR-002
@@ -427,24 +420,56 @@ def test_a_revert_that_would_change_nothing_makes_no_commit(
     assert dry["changed"] is False and dry["files"] == []
 
 
-# @spec VAULT-WRITE-004, VAULT-WRITE-005, VAULT-WRITE-006
-def test_a_moved_branch_runs_the_revert_again_and_a_second_rejection_is_a_push_conflict(
+# @spec VAULT-WRITE-004
+def test_a_moved_branch_reruns_the_whole_revert_against_the_new_tip(
     service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
-    tip = remote.head()
     real = VaultService._push
-    answers = iter([False])
-    monkeypatch.setattr(
-        VaultService, "_push", lambda self, c: next(answers, None) or real(self, c)
-    )
+    calls: list[str] = []
+
+    def push(self: VaultService, c: str) -> bool:
+        calls.append(c)
+        if len(calls) == 1:
+            remote.mac_commit({"Deep.md": "# Deep moved on\n"})
+            return False
+        return real(self, c)
+
+    monkeypatch.setattr(VaultService, "_push", push)
 
     result = service.revert_change(OWNER, commit)
 
+    assert len(calls) == 2 and calls[0] != calls[1]
     assert remote.head() == result["commit"]
+    assert remote.show("Deep.md") == "# Deep moved on\n"  # the new tip's change survived
     assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
 
-    commit = edit(service, "ideas/Beta.md", "# Beta\n\nAgain.\n")
+
+# @spec VAULT-WRITE-004, VAULT-REVERT-002, VAULT-WRITE-006
+def test_the_rerun_checks_staleness_again(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    calls: list[str] = []
+
+    def push(self: VaultService, c: str) -> bool:
+        calls.append(c)
+        remote.mac_commit({"ideas/Beta.md": "# Beta\n\nBy hand meanwhile.\n"})
+        return False
+
+    monkeypatch.setattr(VaultService, "_push", push)
+
+    fails(service, commit, "stale_revision")
+
+    assert len(calls) == 1
+    untouched(service, remote, remote.head())
+
+
+# @spec VAULT-WRITE-005, VAULT-WRITE-006
+def test_a_second_rejection_is_a_push_conflict(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
     tip = remote.head()
     monkeypatch.setattr(VaultService, "_push", lambda self, c: False)
 
