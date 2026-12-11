@@ -1,0 +1,503 @@
+"""revert_change: one new commit undoing one commit the server made, through the same guards."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from obsidian_git_mcp.errors import VaultError
+from obsidian_git_mcp.server import offered_tools
+from obsidian_git_mcp.service import VaultService
+from tests.conftest import (
+    GUARD_WORD,
+    OWNER,
+    OWNER_EMAIL,
+    SEED,
+    FakeRefusals,
+    FakeTokens,
+    Remote,
+    git,
+    make_settings,
+)
+from tests.test_dry_run import untouched
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from obsidian_git_mcp.config import Settings
+    from tests.conftest import Clock
+
+
+def rev(service: VaultService, note: str) -> str:
+    return str(service.read_note(OWNER, note)["revision"])
+
+
+def edit(service: VaultService, note: str, body: str) -> str:
+    return str(service.edit_note(OWNER, note, rev(service, note), body=body)["commit"])
+
+
+def forge(remote: Remote, files: dict[str, str | None], verb: str = "edit") -> str:
+    """A commit that looks like the server's (subject and trailer) but is made by someone else."""
+    message = f"vault: {verb} forged\n\nVault-Caller: {OWNER_EMAIL}\n"
+    return remote.mac_commit(files, message)
+
+
+def fails(service: VaultService, commit: str, code: str, **kwargs: Any) -> VaultError:
+    with pytest.raises(VaultError) as exc:
+        service.revert_change(OWNER, commit, **kwargs)
+    assert exc.value.code == code
+    return exc.value
+
+
+# @spec VAULT-TOOL-016, VAULT-REVERT-003
+def test_reverts_an_edit(service: VaultService, remote: Remote) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    assert remote.show("ideas/Beta.md") == "# Beta\n\nChanged.\n"
+    before = remote.commits()
+
+    result = service.revert_change(OWNER, commit)
+
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+    assert remote.commits() == before + 1
+    assert remote.head() == result["commit"]
+    assert result["reverted"] == commit
+    assert result["changed"] is True
+    assert result["paths"] == ["ideas/Beta.md"]
+    assert result["answered_from"] == commit
+    assert "path" not in result
+    assert "revision" not in result
+
+
+# @spec VAULT-TOOL-016
+def test_reverting_a_move_brings_the_link_rewrites_back(
+    service: VaultService, remote: Remote
+) -> None:
+    moved = service.move_note(OWNER, "ideas/Beta.md", rev(service, "ideas/Beta.md"), "ideas/B2.md")
+    assert moved["also_changed"]
+    commit = str(moved["commit"])
+
+    result = service.revert_change(OWNER, commit)
+
+    for path in ("ideas/Beta.md", "ideas/Alpha.md", "notes/Gamma.md"):
+        assert remote.show(path) == SEED[path]
+    assert remote.show("ideas/B2.md") is None
+    assert sorted(result["paths"]) == sorted(
+        ["ideas/Beta.md", "ideas/B2.md", *moved["also_changed"]]
+    )
+
+
+# @spec VAULT-TOOL-016
+def test_reverting_a_delete_returns_the_note_from_the_trash(
+    service: VaultService, remote: Remote
+) -> None:
+    deleted = service.delete_note(OWNER, "notes/Gamma.md", rev(service, "notes/Gamma.md"))
+    assert remote.show("notes/Gamma.md") is None
+
+    service.revert_change(OWNER, str(deleted["commit"]))
+
+    assert remote.show("notes/Gamma.md") == SEED["notes/Gamma.md"]
+    assert not any(p.endswith("Gamma.md") and p != "notes/Gamma.md" for p in remote.files())
+
+
+# @spec VAULT-TOOL-016
+def test_reverting_a_create_removes_the_note(service: VaultService, remote: Remote) -> None:
+    created = service.create_note(OWNER, "ideas/New.md", "# New\n")
+    assert remote.show("ideas/New.md") == "# New\n"
+
+    service.revert_change(OWNER, str(created["commit"]))
+
+    assert "ideas/New.md" not in remote.files()
+
+
+# @spec VAULT-REVERT-003, VAULT-REVERT-004, VAULT-ID-003, VAULT-WRITE-001
+def test_the_revert_commit_has_the_caller_and_shows_as_a_revert(
+    service: VaultService, remote: Remote
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n")
+
+    result = service.revert_change(OWNER, commit)
+
+    last = remote.last_commit()
+    assert last["author_email"] == OWNER.author_email
+    assert last["author_name"] == OWNER.author_name
+    assert last["message"].startswith(f"vault: revert {commit[:7]}\n")
+    assert f"Vault-Caller: {OWNER_EMAIL}" in last["message"]
+    assert "Beta" not in last["message"].split("Vault-Caller")[0].split("\n", 1)[0]
+    newest = service.recent_changes(OWNER)["changes"][0]
+    assert newest["commit"] == result["commit"]
+    assert newest["verb"] == "revert"
+    assert newest["caller"] == OWNER_EMAIL
+    history = service.note_history(OWNER, "ideas/Beta.md")["changes"][0]
+    assert history["verb"] == "revert"
+
+
+# @spec VAULT-REVERT-001
+def test_a_revert_can_itself_be_reverted(service: VaultService, remote: Remote) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    first = service.revert_change(OWNER, commit)
+
+    service.revert_change(OWNER, str(first["commit"]))
+
+    assert remote.show("ideas/Beta.md") == "# Beta\n\nChanged.\n"
+
+
+# @spec VAULT-TOOL-016
+def test_a_full_id_and_an_unambiguous_prefix_both_resolve(
+    service: VaultService, remote: Remote
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    service.revert_change(OWNER, commit.upper())  # case does not matter
+    again = edit(service, "ideas/Beta.md", "# Beta\n\nAgain.\n")
+
+    result = service.revert_change(OWNER, again[:10])
+
+    assert result["reverted"] == again
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+
+
+# @spec VAULT-REVERT-001
+def test_an_unknown_or_malformed_commit_is_not_found(
+    service: VaultService, remote: Remote
+) -> None:
+    tip = remote.head()
+    for given in ("deadbeefdeadbeef", "abc", "--help", "HEAD", "", "zzzz"):
+        fails(service, given, "not_found")
+    assert remote.head() == tip
+
+
+# @spec VAULT-REVERT-001
+def test_a_commit_the_clone_holds_but_the_branch_lost_is_not_found(
+    service: VaultService, remote: Remote
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    remote.force_push_rewrite()  # the amended tip replaces the server's commit
+
+    fails(service, commit, "not_found")
+
+    # the object is still in the clone, so it was the branch check that refused it
+    assert service.repo.commit_candidates(commit[:10]) == [commit]
+
+
+# @spec VAULT-REVERT-001, VAULT-ERR-002
+def test_a_prefix_matching_two_commits_is_ambiguous(service: VaultService, remote: Remote) -> None:
+    stream = "".join(
+        f"commit refs/heads/main\ncommitter T <t@example.com> {1_700_000_000 + i} +0000\n"
+        f"data 3\nc{i % 10}\n{'from refs/heads/main^0' + chr(10) if i == 0 else ''}\n"
+        for i in range(2500)
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"], cwd=remote.mac, input=stream.encode(), check=True
+    )
+    git(remote.mac, "push", "-q", "-f", "origin", "main")
+    seen: dict[str, str] = {}
+    prefix = ""
+    for commit in git(remote.bare, "rev-list", "main").split():
+        if commit[:4] in seen:
+            prefix = commit[:4]
+            break
+        seen[commit[:4]] = commit
+    assert prefix
+
+    error = fails(service, prefix, "ambiguous")
+
+    assert len(error.detail["candidates"]) >= 2
+
+
+# @spec VAULT-REVERT-001
+def test_a_commit_the_server_did_not_make_is_refused(
+    service: VaultService, remote: Remote
+) -> None:
+    plain = remote.mac_commit({"ideas/Beta.md": "# Beta\n\nBy hand.\n"})
+    tip = remote.head()
+
+    fails(service, plain, "confinement")
+
+    assert remote.head() == tip
+    # a vault subject without the trailer is not the server's either
+    untrailed = remote.mac_commit({"ideas/Beta.md": "# Beta\n\nAgain.\n"}, "vault: edit x\n")
+    fails(service, untrailed, "confinement")
+
+
+# @spec VAULT-REVERT-001
+def test_a_merge_and_the_root_commit_are_refused(service: VaultService, remote: Remote) -> None:
+    root = git(remote.bare, "rev-list", "--max-parents=0", "main").strip()
+    fails(service, root, "confinement")
+    message = f"vault: edit merged\n\nVault-Caller: {OWNER_EMAIL}\n"
+    git(remote.mac, "checkout", "-q", "-b", "side")
+    (remote.mac / "Side.md").write_text("# Side\n")
+    git(remote.mac, "add", "Side.md")
+    git(remote.mac, "commit", "-q", "-m", "side work")
+    git(remote.mac, "checkout", "-q", "main")
+    (remote.mac / "Main.md").write_text("# Main\n")
+    git(remote.mac, "add", "Main.md")
+    git(remote.mac, "commit", "-q", "-m", "main work")
+    git(remote.mac, "merge", "-q", "--no-ff", "-m", message, "side")
+    git(remote.mac, "push", "-q", "origin", "main")
+
+    fails(service, remote.head(), "confinement")
+
+
+# @spec VAULT-REVERT-001, VAULT-HIST-003
+@pytest.mark.parametrize("path", ["data.txt", ".hidden/Secret.md", "ideas/pic.png"])
+def test_a_commit_that_changed_a_path_history_would_not_show_is_refused(
+    service: VaultService, remote: Remote, path: str
+) -> None:
+    commit = forge(remote, {path: "x\n", "ideas/Beta.md": "# Beta\n\nForged.\n"})
+
+    fails(service, commit, "confinement")
+
+
+# @spec VAULT-REVERT-001, VAULT-HIST-003
+def test_a_commit_changing_a_path_outside_the_subdirectory_is_refused(
+    remote: Remote,
+    tmp_path: Path,
+    tokens: FakeTokens,
+    refusals: FakeRefusals,
+    clock: Clock,
+) -> None:
+    settings = make_settings(remote, tmp_path / "sub", subdirectory="ideas")
+    svc = VaultService(settings, tokens, refusals, clock=clock)
+    svc.start()
+    inside = forge(remote, {"ideas/Beta.md": "# Beta\n\nForged.\n"})
+    outside = forge(remote, {"ideas/Alpha.md": "# A\n", "notes/Gamma.md": "# G\n"})
+    none = forge(remote, {"notes/Twin.md": "# T\n"})
+
+    fails(svc, outside, "confinement")
+    fails(svc, none, "confinement")
+    assert svc.revert_change(OWNER, inside)["paths"] == ["Beta.md"]
+
+
+# @spec VAULT-REVERT-002
+def test_a_later_commit_on_a_changed_path_is_stale(service: VaultService, remote: Remote) -> None:
+    first = edit(service, "ideas/Beta.md", "# Beta\n\nOne.\n")
+    second = edit(service, "ideas/Beta.md", "# Beta\n\nTwo.\n")
+    tip = remote.head()
+
+    error = fails(service, first, "stale_revision")
+
+    assert error.detail["later_commits"] == [second]
+    assert error.detail["paths"] == ["ideas/Beta.md"]
+    assert remote.head() == tip
+    # the latest commit has none after it, so it reverts
+    service.revert_change(OWNER, second)
+
+
+# @spec VAULT-REVERT-002
+def test_a_later_commit_on_either_side_of_a_move_is_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    moved = service.move_note(OWNER, "ideas/Beta.md", rev(service, "ideas/Beta.md"), "ideas/B2.md")
+    later = edit(service, "ideas/B2.md", "# Beta\n\nEdited after the move.\n")
+    assert fails(service, str(moved["commit"]), "stale_revision").detail["later_commits"] == [
+        later
+    ]
+    service.revert_change(OWNER, later)
+
+    reborn = str(service.create_note(OWNER, "ideas/Beta.md", "# Reborn\n")["commit"])
+    error = fails(service, str(moved["commit"]), "stale_revision")
+    assert reborn in error.detail["later_commits"]
+    assert "ideas/Beta.md" in error.detail["paths"]
+
+
+# @spec VAULT-REVERT-003, VAULT-REFUSE-006, VAULT-REFUSE-007
+def test_a_revert_that_re_adds_guarded_text_is_refused_with_lines_only(
+    service: VaultService, remote: Remote, caplog: pytest.LogCaptureFixture
+) -> None:
+    commit = edit(service, "notes/Legacy.md", "# Legacy\n")
+    tip = remote.head()
+
+    with caplog.at_level(logging.DEBUG):
+        error = fails(service, commit, "refused_guard")
+
+    assert error.detail["added_matches"] == 1
+    assert error.detail["hits"] == [{"in": "content", "file": "notes/Legacy.md", "lines": [3]}]
+    assert GUARD_WORD not in repr(error.detail)
+    assert remote.head() == tip
+    assert all(GUARD_WORD not in r.getMessage() for r in caplog.records)
+
+
+# @spec VAULT-REVERT-003, VAULT-REFUSE-003, VAULT-REFUSE-004
+def test_a_move_away_from_a_pinned_path_is_refused(service: VaultService, remote: Remote) -> None:
+    text = SEED["ideas/Pinned.md"]
+    commit = forge(remote, {"ideas/Pinned.md": None, "Elsewhere.md": text}, "move")
+
+    fails(service, commit, "refused_pinned")
+
+
+# @spec VAULT-REVERT-003, VAULT-REFUSE-003, VAULT-REFUSE-004
+def test_a_move_onto_a_pinned_path_is_refused(service: VaultService, remote: Remote) -> None:
+    remote.mac_commit({"ideas/Pinned.md": None})
+    commit = forge(remote, {"Deep.md": None, "ideas/Pinned.md": "# New\n"}, "move")
+
+    fails(service, commit, "refused_pinned")
+
+
+# @spec VAULT-REVERT-003, VAULT-WRITE-008
+def test_a_restore_over_the_size_cap_is_refused(
+    remote: Remote,
+    tmp_path: Path,
+    tokens: FakeTokens,
+    refusals: FakeRefusals,
+    clock: Clock,
+) -> None:
+    settings = make_settings(remote, tmp_path / "small", size_cap_bytes=2_000)
+    svc = VaultService(settings, tokens, refusals, clock=clock)
+    svc.start()
+    remote.mac_commit({"ideas/Big.md": "# Big\n" + "x" * 3_000 + "\n"})
+    deleted = forge(remote, {"ideas/Big.md": None}, "delete")
+
+    error = fails(svc, deleted, "too_large")
+
+    assert error.detail["cap"] == 2_000
+
+
+# @spec VAULT-DRY-001, VAULT-DRY-002, VAULT-DRY-003, VAULT-DRY-007, VAULT-REVERT-003
+def test_a_dry_run_describes_the_revert_and_changes_nothing(
+    service: VaultService, remote: Remote
+) -> None:
+    moved = service.move_note(OWNER, "ideas/Beta.md", rev(service, "ideas/Beta.md"), "ideas/B2.md")
+    tip = remote.head()
+
+    result = service.revert_change(OWNER, str(moved["commit"]), dry_run=True)
+
+    untouched(service, remote, tip)
+    assert result["dry_run"] is True
+    assert result["changed"] is True
+    assert result["also_changed"] == []
+    assert result["verdict"] == {"guard": "ok", "size": "ok"}
+    assert result["reverted"] == moved["commit"]
+    assert "path" not in result and "revision" not in result
+    actions = {f["path"]: f["action"] for f in result["files"]}
+    assert actions["ideas/Beta.md"] == "create"
+    assert actions["ideas/B2.md"] == "delete"
+    assert actions["ideas/Alpha.md"] == "change"
+    diff = next(f["diff"] for f in result["files"] if f["path"] == "ideas/Alpha.md")
+    assert diff.startswith("--- a/ideas/Alpha.md")
+
+
+# @spec VAULT-DRY-004, VAULT-DRY-007
+def test_a_refused_dry_run_fails_the_same_way_and_leaves_the_clone_alone(
+    service: VaultService, remote: Remote
+) -> None:
+    commit = edit(service, "notes/Legacy.md", "# Legacy\n")
+    tip = remote.head()
+
+    fails(service, commit, "refused_guard", dry_run=True)
+
+    untouched(service, remote, tip)
+
+
+# @spec VAULT-REVERT-001
+def test_a_commit_that_changed_a_mode_is_refused(service: VaultService, remote: Remote) -> None:
+    git(remote.mac, "pull", "-q", "--rebase")
+    git(remote.mac, "update-index", "--chmod=+x", "ideas/Beta.md")
+    git(remote.mac, "commit", "-q", "-m", f"vault: edit mode\n\nVault-Caller: {OWNER_EMAIL}\n")
+    git(remote.mac, "push", "-q", "origin", "main")
+    tip = remote.head()
+
+    fails(service, tip, "confinement")
+
+    assert remote.head() == tip
+
+
+# @spec VAULT-WRITE-002
+def test_a_revert_that_would_change_nothing_makes_no_commit(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    monkeypatch.setattr(VaultService, "_changed", lambda self, snap, plan: False)
+
+    result = service.revert_change(OWNER, commit)
+    dry = service.revert_change(OWNER, commit, dry_run=True)
+
+    assert remote.head() == commit
+    assert result["changed"] is False
+    assert result["paths"] == []
+    assert "commit" not in result and "path" not in result and "revision" not in result
+    assert dry["changed"] is False and dry["files"] == []
+
+
+# @spec VAULT-WRITE-004
+def test_a_moved_branch_reruns_the_whole_revert_against_the_new_tip(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    real = VaultService._push
+    calls: list[str] = []
+
+    def push(self: VaultService, c: str) -> bool:
+        calls.append(c)
+        if len(calls) == 1:
+            remote.mac_commit({"Deep.md": "# Deep moved on\n"})
+            return False
+        return real(self, c)
+
+    monkeypatch.setattr(VaultService, "_push", push)
+
+    result = service.revert_change(OWNER, commit)
+
+    assert len(calls) == 2 and calls[0] != calls[1]
+    assert remote.head() == result["commit"]
+    assert remote.show("Deep.md") == "# Deep moved on\n"  # the new tip's change survived
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+
+
+# @spec VAULT-WRITE-004, VAULT-REVERT-002, VAULT-WRITE-006
+def test_the_rerun_checks_staleness_again(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    calls: list[str] = []
+
+    def push(self: VaultService, c: str) -> bool:
+        calls.append(c)
+        remote.mac_commit({"ideas/Beta.md": "# Beta\n\nBy hand meanwhile.\n"})
+        return False
+
+    monkeypatch.setattr(VaultService, "_push", push)
+
+    fails(service, commit, "stale_revision")
+
+    assert len(calls) == 1
+    untouched(service, remote, remote.head())
+
+
+# @spec VAULT-WRITE-005, VAULT-WRITE-006
+def test_a_second_rejection_is_a_push_conflict(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    tip = remote.head()
+    monkeypatch.setattr(VaultService, "_push", lambda self, c: False)
+
+    fails(service, commit, "push_conflict")
+
+    untouched(service, remote, tip)
+
+
+# @spec VAULT-AUDIT-001, VAULT-AUDIT-002, VAULT-DRY-005
+def test_no_log_line_holds_note_text_or_a_guard_pattern(
+    service: VaultService, remote: Remote, caplog: pytest.LogCaptureFixture
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nSecret sentence about the vault.\n")
+    legacy = edit(service, "notes/Legacy.md", "# Legacy\n")
+
+    with caplog.at_level(logging.DEBUG):
+        service.revert_change(OWNER, commit, dry_run=True)
+        service.revert_change(OWNER, commit)
+        fails(service, legacy, "refused_guard")
+
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Secret sentence" not in text
+    assert "Intro." not in text
+    assert GUARD_WORD not in text
+    assert "\\b" not in text
+
+
+# @spec VAULT-ID-002, VAULT-TOOL-016
+def test_only_a_write_mode_caller_is_offered_revert_change(settings: Settings) -> None:
+    assert "revert_change" in offered_tools("write", settings)
+    assert "revert_change" not in offered_tools("read", settings)

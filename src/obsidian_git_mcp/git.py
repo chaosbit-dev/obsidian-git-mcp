@@ -77,6 +77,27 @@ class LogEntry:
     changes: tuple[PathChange, ...]
 
 
+@dataclass(frozen=True)
+class CommitInfo:
+    commit: str
+    parents: tuple[str, ...]
+    subject: str
+    trailer_caller: str | None
+
+
+@dataclass(frozen=True)
+class RawChange:
+    """One path a commit changed against its parent; an absent side's oid is None."""
+
+    path: str  # repository-relative
+    old_mode: str
+    new_mode: str
+    old_oid: str | None
+    new_oid: str | None
+
+
+_HEX = re.compile(r"[0-9a-f]{4,40}")
+_ZEROS = re.compile(r"0+")
 _STAT = re.compile(r"(\d+|-)\t(\d+|-)\t")
 _HASH = re.compile(r"[0-9a-f]{40,64}")
 
@@ -269,6 +290,90 @@ class Repo:
         args = ["log", fmt, "--numstat", "-z", "--diff-merges=first-parent"]
         args += ["--follow", rev, "--", path] if path else ["--no-renames", rev]
         return parse_log(self.git(*args))
+
+    @staticmethod
+    def _hex(rev: str) -> str:
+        """`rev` if it is 4-40 hex characters, so no option-looking text reaches git."""
+        if not _HEX.fullmatch(rev):
+            raise GitError(["rev-parse"], 1, "not a commit id")
+        return rev
+
+    def commit_candidates(self, prefix: str) -> list[str]:
+        """The full ids of the commit objects `prefix` (4-40 hex characters) could mean."""
+        out = self.text("rev-parse", f"--disambiguate={self._hex(prefix)}")
+        ids = [line for line in out.splitlines() if line]
+        if not ids:
+            return []
+        stdin = ("\n".join(ids) + "\n").encode()
+        kinds = self.git("cat-file", "--batch-check=%(objecttype) %(objectname)", stdin=stdin)
+        return [
+            line.split(" ")[1]
+            for line in kinds.decode().splitlines()
+            if line.startswith("commit ")
+        ]
+
+    def is_ancestor(self, rev: str, head: str) -> bool:
+        """True when commit `rev` is `head` or reachable from it."""
+        try:
+            self.git("merge-base", "--is-ancestor", self._hex(rev), self._hex(head))
+        except GitError as exc:
+            if exc.returncode == 1:
+                return False
+            raise
+        return True
+
+    def commit_info(self, rev: str) -> CommitInfo:
+        """Full id, parents, subject and caller trailer of the commit `rev` (4-40 hex)."""
+        trailers = f"%(trailers:key={CALLER_TRAILER},valueonly)"
+        out = self.git("log", "-1", f"--format=%H%x00%P%x00%s%x00{trailers}", self._hex(rev), "--")
+        tokens = out.decode("utf-8", "surrogateescape").split("\0")
+        if len(tokens) != 4 or not _HASH.fullmatch(tokens[0]):
+            raise _malformed("a commit header is not four tokens")
+        callers = [line.strip() for line in tokens[3].splitlines() if line.strip()]
+        return CommitInfo(
+            tokens[0], tuple(tokens[1].split()), tokens[2], callers[0] if callers else None
+        )
+
+    def changed_paths(self, rev: str) -> list[RawChange]:
+        """The paths `rev` changed against its single parent, a move as a delete and a create."""
+        rev = self._hex(rev)
+        out = self.git("diff-tree", "-r", "-z", "--no-renames", f"{rev}^", rev)
+        tokens = out.decode("utf-8", "surrogateescape").split("\0")
+        changes: list[RawChange] = []
+        i = 0
+        while i + 1 < len(tokens) and tokens[i]:
+            meta = tokens[i].lstrip(":").split(" ")
+            if len(meta) != 5:
+                raise _malformed("a diff-tree line is not five fields")
+            old_oid, new_oid = (None if _ZEROS.fullmatch(o) else o for o in meta[2:4])
+            changes.append(RawChange(tokens[i + 1], meta[0], meta[1], old_oid, new_oid))
+            i += 2
+        return changes
+
+    def paths_touched_since(
+        self, rev: str, paths: Sequence[str], head: str
+    ) -> list[tuple[str, list[str]]]:
+        """Commits in `rev..head`, newest first, each with those of `paths` it changed."""
+        span = f"{self._hex(rev)}..{self._hex(head)}"
+        out = self.git(
+            "--literal-pathspecs",
+            "log",
+            "--format=%x01%H",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            span,
+            "--",
+            *paths,
+        )
+        found: list[tuple[str, list[str]]] = []
+        for chunk in out.decode("utf-8", "surrogateescape").split("\x01"):
+            if not chunk:
+                continue
+            commit, _, rest = chunk.partition("\0")
+            names = [n.strip("\n") for n in rest.split("\0")]
+            found.append((commit.strip(), [n for n in names if n]))
+        return found
 
     # writing ---------------------------------------------------------------------------------
     def hash_blob(self, data: bytes) -> str:

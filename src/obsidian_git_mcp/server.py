@@ -38,6 +38,7 @@ WRITE_TOOLS = (
     "replace_in_note",
     "move_note",
     "delete_note",
+    "revert_change",
 )
 ARCHIVE_TOOL = "archive_note"
 UNKNOWN_TOOL = "(unknown)"
@@ -542,6 +543,31 @@ def build_app(
             ctx,
             "delete_note",
             lambda who: service.delete_note(who, note, revision, dry_run=dry_run),
+        )
+
+    # @spec VAULT-TOOL-016, VAULT-REVERT-001, VAULT-REVERT-003, VAULT-REVERT-004
+    @mcp.tool(
+        name="revert_change",
+        title="Revert a change",
+        annotations=CHANGING,
+        description=(
+            "Makes one new commit that undoes one commit this server made (`commit`: a full id "
+            "or an unambiguous prefix, as recent_changes and note_history show), restoring each "
+            "path it changed and deleting a path it created. Refused if a later commit changed "
+            "any of those paths, or if the commit changed a file mode, a link or a submodule. "
+            "Returns the new commit, the reverted commit and the paths changed; it has no "
+            "path or revision. "
+            "`dry_run: true` returns the unified diff of every file it would restore, create "
+            "or delete, and the guard and size verdict, and changes nothing."
+        ),
+    )
+    async def revert_change(
+        ctx: Context[Any, Any], commit: str, dry_run: bool = False
+    ) -> CallToolResult:
+        return await run(
+            ctx,
+            "revert_change",
+            lambda who: service.revert_change(who, commit, dry_run=dry_run),
         )
 
     if settings.archive_folder:
