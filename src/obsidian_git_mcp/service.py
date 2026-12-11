@@ -67,7 +67,8 @@ _VERBS = {
     "revert_change": "revert",
 }
 _REVERT_ID = re.compile(r"[0-9a-f]{4,40}")
-_REVERTABLE_MODES = ("100644", "100755")
+# A revert restores text only, so it refuses a commit that touched any other mode.
+_REVERTABLE_MODE = "100644"
 
 
 def _text(data: bytes) -> str:
@@ -912,7 +913,7 @@ class VaultService:
                     or not is_note_path(path)
                     or (is_hidden(path) and not (trash and under(path, trash)))
                     or any(
-                        mode not in _REVERTABLE_MODES
+                        mode != _REVERTABLE_MODE
                         for mode, oid in (
                             (change.old_mode, change.old_oid),
                             (change.new_mode, change.new_oid),
@@ -1394,6 +1395,7 @@ class VaultService:
             "reverted": plan.reverted,
             "changed": True,
             "paths": [_clean(p) for p in paths],
+            "answered_from": snap.commit,
         }
         return result, paths, len(paths), commit
 

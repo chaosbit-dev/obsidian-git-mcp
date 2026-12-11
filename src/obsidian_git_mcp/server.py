@@ -556,8 +556,8 @@ def build_app(
             "path it changed and deleting a path it created. Refused if a later commit changed "
             "any of those paths. Returns the new commit, the reverted commit and the paths "
             "changed; it has no path or revision. "
-            "`dry_run: true` returns the unified diffs, the other notes it would touch and the "
-            "guard and size verdict, and changes nothing."
+            "`dry_run: true` returns the unified diff of every file it would restore, create "
+            "or delete, and the guard and size verdict, and changes nothing."
         ),
     )
     async def revert_change(

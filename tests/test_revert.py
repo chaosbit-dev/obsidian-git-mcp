@@ -66,6 +66,7 @@ def test_reverts_an_edit(service: VaultService, remote: Remote) -> None:
     assert result["reverted"] == commit
     assert result["changed"] is True
     assert result["paths"] == ["ideas/Beta.md"]
+    assert result["answered_from"] == commit
     assert "path" not in result
     assert "revision" not in result
 
@@ -287,7 +288,7 @@ def test_a_later_commit_on_a_changed_path_is_stale(service: VaultService, remote
     assert error.detail["later_commits"] == [second]
     assert error.detail["paths"] == ["ideas/Beta.md"]
     assert remote.head() == tip
-    # the latest is fine, and then the earlier one no longer has a later commit on a path
+    # the latest commit has none after it, so it reverts
     service.revert_change(OWNER, second)
 
 
@@ -396,21 +397,25 @@ def test_a_refused_dry_run_fails_the_same_way_and_leaves_the_clone_alone(
     untouched(service, remote, tip)
 
 
-# @spec VAULT-WRITE-002
-def test_a_revert_that_changes_nothing_makes_no_commit(
-    service: VaultService, remote: Remote
-) -> None:
+# @spec VAULT-REVERT-001
+def test_a_commit_that_changed_a_mode_is_refused(service: VaultService, remote: Remote) -> None:
     git(remote.mac, "pull", "-q", "--rebase")
     git(remote.mac, "update-index", "--chmod=+x", "ideas/Beta.md")
-    git(
-        remote.mac,
-        "commit",
-        "-q",
-        "-m",
-        f"vault: edit mode\n\nVault-Caller: {OWNER_EMAIL}\n",
-    )
+    git(remote.mac, "commit", "-q", "-m", f"vault: edit mode\n\nVault-Caller: {OWNER_EMAIL}\n")
     git(remote.mac, "push", "-q", "origin", "main")
-    commit = remote.head()
+    tip = remote.head()
+
+    fails(service, tip, "confinement")
+
+    assert remote.head() == tip
+
+
+# @spec VAULT-WRITE-002
+def test_a_revert_that_would_change_nothing_makes_no_commit(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    monkeypatch.setattr(VaultService, "_changed", lambda self, snap, plan: False)
 
     result = service.revert_change(OWNER, commit)
     dry = service.revert_change(OWNER, commit, dry_run=True)
@@ -420,6 +425,32 @@ def test_a_revert_that_changes_nothing_makes_no_commit(
     assert result["paths"] == []
     assert "commit" not in result and "path" not in result and "revision" not in result
     assert dry["changed"] is False and dry["files"] == []
+
+
+# @spec VAULT-WRITE-004, VAULT-WRITE-005, VAULT-WRITE-006
+def test_a_moved_branch_runs_the_revert_again_and_a_second_rejection_is_a_push_conflict(
+    service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    tip = remote.head()
+    real = VaultService._push
+    answers = iter([False])
+    monkeypatch.setattr(
+        VaultService, "_push", lambda self, c: next(answers, None) or real(self, c)
+    )
+
+    result = service.revert_change(OWNER, commit)
+
+    assert remote.head() == result["commit"]
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nAgain.\n")
+    tip = remote.head()
+    monkeypatch.setattr(VaultService, "_push", lambda self, c: False)
+
+    fails(service, commit, "push_conflict")
+
+    untouched(service, remote, tip)
 
 
 # @spec VAULT-AUDIT-001, VAULT-AUDIT-002, VAULT-DRY-005
