@@ -403,6 +403,110 @@ def test_a_commit_that_changed_a_mode_is_refused(service: VaultService, remote: 
     assert remote.head() == tip
 
 
+def make_executable(remote: Remote, path: str) -> None:
+    git(remote.mac, "pull", "-q", "--rebase")
+    git(remote.mac, "update-index", "--chmod=+x", path)
+    git(remote.mac, "commit", "-q", "-m", "chmod by hand")
+    git(remote.mac, "push", "-q", "origin", "main")
+
+
+def mode_of(remote: Remote, path: str) -> str:
+    return git(remote.bare, "ls-tree", remote.branch, "--", path).split()[0]
+
+
+# @spec VAULT-TOOL-016, VAULT-REVERT-001
+def test_an_edit_of_an_executable_note_can_be_reverted(
+    service: VaultService, remote: Remote
+) -> None:
+    make_executable(remote, "ideas/Beta.md")
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+
+    service.revert_change(OWNER, commit)
+
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+    assert mode_of(remote, "ideas/Beta.md") == "100755"
+
+
+# @spec VAULT-TOOL-016
+def test_a_restored_executable_note_keeps_its_mode(service: VaultService, remote: Remote) -> None:
+    make_executable(remote, "notes/Gamma.md")
+    deleted = service.delete_note(OWNER, "notes/Gamma.md", rev(service, "notes/Gamma.md"))
+
+    service.revert_change(OWNER, str(deleted["commit"]))
+
+    assert remote.show("notes/Gamma.md") == SEED["notes/Gamma.md"]
+    assert mode_of(remote, "notes/Gamma.md") == "100755"
+
+
+# @spec VAULT-REVERT-003, VAULT-WRITE-007, VAULT-TOOL-016
+def test_a_restore_under_what_is_now_a_file_is_refused(
+    service: VaultService, remote: Remote
+) -> None:
+    service.create_note(OWNER, "ideas/fresh/x.md", "# X\n")
+    deleted = service.delete_note(OWNER, "ideas/fresh/x.md", rev(service, "ideas/fresh/x.md"))
+    remote.mac_commit({"ideas/fresh": "a plain file\n"}, "a file where the folder was")
+    tip = remote.head()
+
+    fails(service, str(deleted["commit"]), "confinement")
+    fails(service, str(deleted["commit"]), "confinement", dry_run=True)
+
+    untouched(service, remote, tip)
+    assert remote.show("ideas/fresh") == "a plain file\n"
+
+
+# @spec VAULT-REVERT-003, VAULT-WRITE-007, VAULT-TOOL-016
+def test_a_restore_where_a_folder_now_is_is_refused(service: VaultService, remote: Remote) -> None:
+    service.create_note(OWNER, "ideas/Q.md", "# Q\n")
+    deleted = service.delete_note(OWNER, "ideas/Q.md", rev(service, "ideas/Q.md"))
+    remote.mac_commit({"ideas/Q.md/inner.txt": "inside\n"}, "a folder where the note was")
+    tip = remote.head()
+
+    fails(service, str(deleted["commit"]), "confinement")
+
+    untouched(service, remote, tip)
+    assert remote.show("ideas/Q.md/inner.txt") == "inside\n"
+
+
+# @spec VAULT-REVERT-003, VAULT-NAME-006
+def test_a_restore_at_a_path_equivalent_to_a_note_is_refused(
+    service: VaultService, remote: Remote
+) -> None:
+    deleted = service.delete_note(OWNER, "notes/Gamma.md", rev(service, "notes/Gamma.md"))
+    service.create_note(OWNER, "notes/gamma.md", "# gamma\n")
+    tip = remote.head()
+
+    fails(service, str(deleted["commit"]), "confinement")
+
+    untouched(service, remote, tip)
+    assert "notes/Gamma.md" not in remote.files()
+
+
+# @spec VAULT-REVERT-003, VAULT-NAME-006
+def test_a_restore_into_a_folder_now_spelled_differently_is_refused(
+    service: VaultService, remote: Remote
+) -> None:
+    service.create_note(OWNER, "ideas/fresh/x.md", "# X\n")
+    deleted = service.delete_note(OWNER, "ideas/fresh/x.md", rev(service, "ideas/fresh/x.md"))
+    service.create_note(OWNER, "ideas/FRESH/y.md", "# Y\n")
+    tip = remote.head()
+
+    fails(service, str(deleted["commit"]), "confinement")
+
+    untouched(service, remote, tip)
+
+
+# @spec VAULT-TOOL-016, VAULT-NAME-006
+def test_a_case_only_move_can_be_reverted(service: VaultService, remote: Remote) -> None:
+    moved = service.move_note(
+        OWNER, "notes/Gamma.md", rev(service, "notes/Gamma.md"), "notes/gamma.md"
+    )
+
+    service.revert_change(OWNER, str(moved["commit"]))
+
+    assert remote.show("notes/Gamma.md") == SEED["notes/Gamma.md"]
+    assert "notes/gamma.md" not in remote.files()
+
+
 # @spec VAULT-WRITE-002
 def test_a_revert_that_would_change_nothing_makes_no_commit(
     service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch

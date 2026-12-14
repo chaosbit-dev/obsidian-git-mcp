@@ -19,7 +19,15 @@ from typing import TYPE_CHECKING, Any
 
 from obsidian_git_mcp import frontmatter, links, refusal_lists, sections
 from obsidian_git_mcp.errors import StartupError, VaultError
-from obsidian_git_mcp.git import CALLER_TRAILER, GitError, LogEntry, Repo, TreeEntry, run
+from obsidian_git_mcp.git import (
+    CALLER_TRAILER,
+    GitError,
+    LogEntry,
+    RawChange,
+    Repo,
+    TreeEntry,
+    run,
+)
 from obsidian_git_mcp.names import (
     Index,
     check_linkable,
@@ -67,8 +75,9 @@ _VERBS = {
     "revert_change": "revert",
 }
 _REVERT_ID = re.compile(r"[0-9a-f]{4,40}")
-# A revert restores text only, so it refuses a commit that touched any other mode.
-_REVERTABLE_MODE = "100644"
+# A revert restores note text only, so it refuses a commit that touched a symbolic link or a
+# submodule, or changed a file's mode. Both note modes (`TreeEntry.is_file`) are revertable.
+_UNREVERTABLE_MODES = frozenset({"120000", "160000"})
 
 
 def _text(data: bytes) -> str:
@@ -151,6 +160,7 @@ class Plan:
     also_changed: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
     reverted: str | None = None  # the commit a revert undoes; such a plan has no target note
+    modes: dict[str, str] = field(default_factory=dict)  # vault path -> mode for a new path
 
 
 class VaultService:
@@ -913,12 +923,17 @@ class VaultService:
                     or not is_note_path(path)
                     or (is_hidden(path) and not (trash and under(path, trash)))
                     or any(
-                        mode != _REVERTABLE_MODE
+                        mode in _UNREVERTABLE_MODES
                         for mode, oid in (
                             (change.old_mode, change.old_oid),
                             (change.new_mode, change.new_oid),
                         )
                         if oid is not None
+                    )
+                    or (
+                        change.old_oid is not None
+                        and change.new_oid is not None
+                        and change.old_mode != change.new_mode
                     )
                 ):
                     raise VaultError(
@@ -928,6 +943,7 @@ class VaultService:
                 vault_paths.append(path)
             if not vault_paths:
                 raise VaultError("confinement", {"reason": "the commit changed no note"})
+            self._check_restored(snap, vault_paths, changes)
             later = self.repo.paths_touched_since(
                 info.commit, [snap.repo_path(p) for p in vault_paths], snap.commit
             )
@@ -950,9 +966,47 @@ class VaultService:
                 path: _text(blobs[c.old_oid]) if c.old_oid is not None else None
                 for path, c in zip(vault_paths, changes, strict=True)
             }
-            return Plan("revert_change", "", files, reverted=info.commit)
+            modes = {
+                path: c.old_mode
+                for path, c in zip(vault_paths, changes, strict=True)
+                if c.old_oid is not None and c.old_mode is not None
+            }
+            return Plan("revert_change", "", files, reverted=info.commit, modes=modes)
 
         return self._change(caller, "revert_change", check, plan, dry_run=dry_run)
+
+    # @spec VAULT-REVERT-003, VAULT-NAME-006, VAULT-WRITE-007, VAULT-TOOL-016
+    def _check_restored(
+        self, snap: Snapshot, vault_paths: list[str], changes: list[RawChange]
+    ) -> None:
+        """A path a revert brings back must be free, as a created note's would be.
+
+        Writing a path whose parent is now a file, or where a folder now is, would silently
+        drop that entry from the tree; restoring a spelling equivalent to an existing note
+        would leave two. A path the same revert deletes counts as free, so reverting a
+        case-only move works.
+        """
+        freed = frozenset(
+            path for path, c in zip(vault_paths, changes, strict=True) if c.old_oid is None
+        )
+        for path, change in zip(vault_paths, changes, strict=True):
+            if change.old_oid is None or path in snap.entries:
+                continue
+            if key(path) in snap.dirs:
+                raise VaultError(
+                    "confinement",
+                    {"path": path, "reason": "a folder now exists at this path"},
+                )
+            dest = self._destination(snap, path, freed=freed)
+            if dest != path:
+                raise VaultError(
+                    "confinement",
+                    {
+                        "path": path,
+                        "existing": dest,
+                        "reason": "an equivalent folder is now spelled differently",
+                    },
+                )
 
     def _on_branch(self, commit: str, snap: Snapshot) -> bool:
         return self.repo.is_ancestor(commit, snap.commit)
@@ -1002,8 +1056,18 @@ class VaultService:
         return resolve_or_fail(snap.index, note)
 
     # @spec VAULT-NAME-006, VAULT-WRITE-007
-    def _destination(self, snap: Snapshot, path: str, *, moving: str | None = None) -> str:
-        """Where a created or moved note will live, spelled with existing folders' case."""
+    def _destination(
+        self,
+        snap: Snapshot,
+        path: str,
+        *,
+        moving: str | None = None,
+        freed: frozenset[str] = frozenset(),
+    ) -> str:
+        """Where a created or moved note will live, spelled with existing folders' case.
+
+        `freed` holds paths the same change deletes, which neither block nor clash.
+        """
         if snap.symlink_on(path) is not None:
             raise VaultError(
                 "confinement", {"path": path, "reason": "passes through a symbolic link"}
@@ -1011,14 +1075,14 @@ class VaultService:
         parts = path.split("/")
         for i in range(1, len(parts)):
             existing = snap.by_key.get(key("/".join(parts[:i])))
-            if existing is not None:
+            if existing is not None and existing not in freed:
                 raise VaultError(
                     "confinement", {"path": path, "reason": f"{existing} is a file, not a folder"}
                 )
         folder = _respell(snap, "/".join(parts[:-1]))
         dest = f"{folder}/{parts[-1]}" if folder else parts[-1]
         clash = snap.by_key.get(key(dest))
-        if clash is not None and clash != moving:
+        if clash is not None and clash != moving and clash not in freed:
             raise VaultError(
                 "confinement",
                 {"path": path, "existing": clash, "reason": "a note exists at an equivalent path"},
@@ -1260,7 +1324,10 @@ class VaultService:
                 continue
             oid = self.repo.hash_blob(_bytes(new))
             oids[path] = oid
-            mode = snap.entries[path].mode if path in snap.entries else moved_mode
+            if path in snap.entries:
+                mode = snap.entries[path].mode
+            else:
+                mode = plan.modes.get(path, moved_mode)
             changes[repo_path] = (mode, oid)
         tree = self.repo.write_tree(snap.commit, changes)
         commit = self.repo.commit_tree(
