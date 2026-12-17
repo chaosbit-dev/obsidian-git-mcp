@@ -22,7 +22,7 @@ from tests.conftest import (
     git,
     make_settings,
 )
-from tests.test_dry_run import untouched
+from tests.test_dry_run import link_note_texts, logged_audit, untouched
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -378,6 +378,44 @@ def test_a_dry_run_describes_the_revert_and_changes_nothing(
     assert diff.startswith("--- a/ideas/Alpha.md")
 
 
+# @spec VAULT-DRY-003, VAULT-REVERT-003
+def test_a_revert_dry_run_cuts_one_diff_at_8000_characters(
+    service: VaultService, remote: Remote
+) -> None:
+    created = service.create_note(OWNER, "ideas/Big.md", "x" * 20_000 + "\n")
+    small = edit(service, "ideas/Beta.md", "# Beta\n\nSmall.\n")
+
+    big = service.revert_change(OWNER, str(created["commit"]), dry_run=True)
+    tiny = service.revert_change(OWNER, small, dry_run=True)
+
+    (entry,) = big["files"]
+    assert entry["action"] == "delete"
+    assert len(entry["diff"]) == 8_000
+    assert entry["truncated"] is True
+    assert "truncated" not in tiny["files"][0]
+
+
+# @spec VAULT-DRY-003, VAULT-REVERT-003
+def test_a_revert_dry_run_cuts_all_diffs_at_32000_and_drops_no_file(
+    service: VaultService, remote: Remote
+) -> None:
+    linking: dict[str, str | None] = dict(link_note_texts(8))
+    remote.mac_commit(linking)
+    moved = service.move_note(OWNER, "ideas/Beta.md", rev(service, "ideas/Beta.md"), "ideas/B2.md")
+    assert len(moved["also_changed"]) >= 8
+
+    result = service.revert_change(OWNER, str(moved["commit"]), dry_run=True)
+
+    assert {f["path"] for f in result["files"]} == {
+        "ideas/Beta.md",
+        "ideas/B2.md",
+        *moved["also_changed"],
+    }
+    assert sum(len(f["diff"]) for f in result["files"]) <= 32_000
+    assert all(len(f["diff"]) <= 8_000 for f in result["files"])
+    assert any(f.get("truncated") for f in result["files"])
+
+
 # @spec VAULT-DRY-004, VAULT-DRY-007
 def test_a_refused_dry_run_fails_the_same_way_and_leaves_the_clone_alone(
     service: VaultService, remote: Remote
@@ -390,7 +428,7 @@ def test_a_refused_dry_run_fails_the_same_way_and_leaves_the_clone_alone(
     untouched(service, remote, tip)
 
 
-# @spec VAULT-REVERT-001
+# @spec VAULT-REVERT-001 (as amended 2026-12-14, homelab-batch#407)
 def test_a_commit_that_changed_a_mode_is_refused(service: VaultService, remote: Remote) -> None:
     git(remote.mac, "pull", "-q", "--rebase")
     git(remote.mac, "update-index", "--chmod=+x", "ideas/Beta.md")
@@ -495,6 +533,34 @@ def test_a_restore_into_a_folder_now_spelled_differently_is_refused(
     untouched(service, remote, tip)
 
 
+# @spec VAULT-NAME-006, VAULT-WRITE-007
+def test_create_and_move_still_refuse_a_taken_destination(
+    service: VaultService, remote: Remote
+) -> None:
+    """`_destination`'s `freed` is empty for them, so nothing they refused is now allowed."""
+    tip = remote.head()
+    beta = rev(service, "ideas/Beta.md")
+    cases: list[tuple[Any, tuple[Any, ...], str | None]] = [
+        (service.create_note, ("notes/gamma.md", "# g\n"), "notes/Gamma.md"),
+        (service.create_note, ("Deep.md/x.md", "# x\n"), None),
+        (service.move_note, ("ideas/Beta.md", beta, "notes/gamma.md"), "notes/Gamma.md"),
+        (service.move_note, ("ideas/Beta.md", beta, "ideas/alpha.md"), "ideas/Alpha.md"),
+        (service.move_note, ("ideas/Beta.md", beta, "Deep.md/Beta.md"), None),
+    ]
+    for call, args, existing in cases:
+        with pytest.raises(VaultError) as exc:
+            call(OWNER, *args)
+        assert exc.value.code == "confinement"
+        if existing is not None:
+            assert exc.value.detail["existing"] == existing
+        else:
+            assert exc.value.detail["reason"] == "Deep.md is a file, not a folder"
+    untouched(service, remote, tip)
+    # a case-only move of the note itself is still allowed
+    service.move_note(OWNER, "ideas/Beta.md", beta, "ideas/beta.md")
+    assert "ideas/beta.md" in remote.files()
+
+
 # @spec VAULT-TOOL-016, VAULT-NAME-006
 def test_a_case_only_move_can_be_reverted(service: VaultService, remote: Remote) -> None:
     moved = service.move_note(
@@ -512,6 +578,11 @@ def test_a_revert_that_would_change_nothing_makes_no_commit(
     service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    # No linear history reaches this for real: VAULT-REVERT-002 refuses any later commit on a
+    # path the reverted commit changed, so the tip still holds that commit's new side of each
+    # path; diff-tree lists only paths whose blob differs, a mode-only change is refused
+    # (VAULT-REVERT-001) and the text round-trip is lossless, so restoring the old side always
+    # differs. Hence the fake, to pin the VAULT-WRITE-002 response shape.
     monkeypatch.setattr(VaultService, "_changed", lambda self, snap, plan: False)
 
     result = service.revert_change(OWNER, commit)
@@ -589,11 +660,25 @@ def test_no_log_line_holds_note_text_or_a_guard_pattern(
     commit = edit(service, "ideas/Beta.md", "# Beta\n\nSecret sentence about the vault.\n")
     legacy = edit(service, "notes/Legacy.md", "# Legacy\n")
 
+    caplog.clear()
     with caplog.at_level(logging.DEBUG):
         service.revert_change(OWNER, commit, dry_run=True)
-        service.revert_change(OWNER, commit)
+        done = service.revert_change(OWNER, commit)
         fails(service, legacy, "refused_guard")
 
+    dry, real, refused = logged_audit(caplog)
+    assert dry["tool"] == real["tool"] == refused["tool"] == "revert_change"
+    assert dry["email"] == real["email"] == OWNER_EMAIL
+    assert dry["dry_run"] is True
+    assert dry["commit"] is None
+    assert dry["outcome"] == "ok"
+    assert dry["paths"] == ["ideas/Beta.md"]
+    assert "dry_run" not in real
+    assert real["commit"] == done["commit"]
+    assert real["paths"] == ["ideas/Beta.md"]
+    assert real["outcome"] == "ok"
+    assert refused["commit"] is None
+    assert refused["outcome"] == "refused_guard"
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "Secret sentence" not in text
     assert "Intro." not in text

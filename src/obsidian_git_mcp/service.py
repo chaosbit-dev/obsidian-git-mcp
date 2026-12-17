@@ -543,8 +543,6 @@ class VaultService:
         folder: str | None,
     ) -> list[dict[str, Any]]:
         """The history entries of the commits that changed a visible note, newest first."""
-        prefix = self._prefix()
-        trash = self.settings.trash_folder.strip("/")
         folder = (folder or "").strip("/")
         floor = None
         if since is not None:
@@ -559,13 +557,8 @@ class VaultService:
             paths: list[str] = []
             stat: dict[str, dict[str, int | None]] = {}
             for change in entry.changes:
-                if not change.path.startswith(prefix):
-                    continue
-                path = change.path[len(prefix) :]
-                if not is_note_path(path) or not under(path, folder):
-                    continue
-                # The trash is shown even when it is a dot-directory (VAULT-HIST-003).
-                if is_hidden(path) and not (trash and under(path, trash)):
+                path = self._shown(change.path)
+                if path is None or not under(path, folder):
                     continue
                 paths.append(_clean(path))
                 stat[_clean(path)] = {"added": change.added, "deleted": change.deleted}
@@ -585,6 +578,24 @@ class VaultService:
                 }
             )
         return found
+
+    # @spec VAULT-HIST-003
+    def _shown(self, repo_path: str) -> str | None:
+        """The vault path of `repo_path` if history shows it, else None.
+
+        Shown: `.md` paths inside the vault subdirectory and outside dot-directories, and paths
+        in the trash even when it is a dot-directory. `revert_change` uses the same rule.
+        """
+        prefix = self._prefix()
+        if not repo_path.startswith(prefix):
+            return None
+        path = repo_path[len(prefix) :]
+        if not is_note_path(path):
+            return None
+        trash = self.settings.trash_folder.strip("/")
+        if is_hidden(path) and not (trash and under(path, trash)):
+            return None
+        return path
 
     def _history_result(
         self, entries: list[dict[str, Any]], limit: int, page: int, head: str
@@ -914,14 +925,11 @@ class VaultService:
                     "confinement", {"reason": "the commit is not one this server made"}
                 )
             changes = self.repo.changed_paths(info.commit)
-            trash = snap.trash
             vault_paths: list[str] = []
             for change in changes:
-                path = change.path[len(snap.prefix) :]
+                path = self._shown(change.path)  # VAULT-HIST-003, as history shows paths
                 if (
-                    not change.path.startswith(snap.prefix)
-                    or not is_note_path(path)
-                    or (is_hidden(path) and not (trash and under(path, trash)))
+                    path is None
                     or any(
                         mode in _UNREVERTABLE_MODES
                         for mode, oid in (
