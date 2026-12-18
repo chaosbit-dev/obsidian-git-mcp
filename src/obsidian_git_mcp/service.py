@@ -989,10 +989,13 @@ class VaultService:
     ) -> None:
         """A path a revert brings back must be free, as a created note's would be.
 
-        Writing a path whose parent is now a file, or where a folder now is, would silently
-        drop that entry from the tree; restoring a spelling equivalent to an existing note
-        would leave two. A path the same revert deletes counts as free, so reverting a
-        case-only move works.
+        VAULT-REVERT-003 runs a created note's resolution on each file a revert writes: it may
+        not pass through a symbolic link (VAULT-WRITE-007) or be equivalent to an existing
+        note (VAULT-NAME-006). Writing a path whose parent is now a file, or where a folder now
+        is, would drop that entry from the tree, so the revert would change a path the reverted
+        commit never changed (VAULT-TOOL-016). A path the same revert deletes counts as free,
+        so reverting a case-only move works. This mirrors `_destination` rather than calling
+        it, so the guard create_note and move_note share keeps no exception for this caller.
         """
         freed = frozenset(
             path for path, c in zip(vault_paths, changes, strict=True) if c.old_oid is None
@@ -1000,12 +1003,25 @@ class VaultService:
         for path, change in zip(vault_paths, changes, strict=True):
             if change.old_oid is None or path in snap.entries:
                 continue
+            if snap.symlink_on(path) is not None:
+                raise VaultError(
+                    "confinement", {"path": path, "reason": "passes through a symbolic link"}
+                )
             if key(path) in snap.dirs:
                 raise VaultError(
                     "confinement",
                     {"path": path, "reason": "a folder now exists at this path"},
                 )
-            dest = self._destination(snap, path, freed=freed)
+            parts = path.split("/")
+            for i in range(1, len(parts)):
+                existing = snap.by_key.get(key("/".join(parts[:i])))
+                if existing is not None and existing not in freed:
+                    raise VaultError(
+                        "confinement",
+                        {"path": path, "reason": f"{existing} is a file, not a folder"},
+                    )
+            folder = _respell(snap, "/".join(parts[:-1]))
+            dest = f"{folder}/{parts[-1]}" if folder else parts[-1]
             if dest != path:
                 raise VaultError(
                     "confinement",
@@ -1013,6 +1029,16 @@ class VaultService:
                         "path": path,
                         "existing": dest,
                         "reason": "an equivalent folder is now spelled differently",
+                    },
+                )
+            clash = snap.by_key.get(key(path))
+            if clash is not None and clash not in freed:
+                raise VaultError(
+                    "confinement",
+                    {
+                        "path": path,
+                        "existing": clash,
+                        "reason": "a note exists at an equivalent path",
                     },
                 )
 
@@ -1070,12 +1096,8 @@ class VaultService:
         path: str,
         *,
         moving: str | None = None,
-        freed: frozenset[str] = frozenset(),
     ) -> str:
-        """Where a created or moved note will live, spelled with existing folders' case.
-
-        `freed` holds paths the same change deletes, which neither block nor clash.
-        """
+        """Where a created or moved note will live, spelled with existing folders' case."""
         if snap.symlink_on(path) is not None:
             raise VaultError(
                 "confinement", {"path": path, "reason": "passes through a symbolic link"}
@@ -1083,14 +1105,14 @@ class VaultService:
         parts = path.split("/")
         for i in range(1, len(parts)):
             existing = snap.by_key.get(key("/".join(parts[:i])))
-            if existing is not None and existing not in freed:
+            if existing is not None:
                 raise VaultError(
                     "confinement", {"path": path, "reason": f"{existing} is a file, not a folder"}
                 )
         folder = _respell(snap, "/".join(parts[:-1]))
         dest = f"{folder}/{parts[-1]}" if folder else parts[-1]
         clash = snap.by_key.get(key(dest))
-        if clash is not None and clash != moving and clash not in freed:
+        if clash is not None and clash != moving:
             raise VaultError(
                 "confinement",
                 {"path": path, "existing": clash, "reason": "a note exists at an equivalent path"},

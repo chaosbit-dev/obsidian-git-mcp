@@ -212,6 +212,30 @@ def run(
     return proc.stdout
 
 
+def _parse_diff_tree(tokens: list[str]) -> list[RawChange]:
+    """Parse `diff-tree -r -z --no-renames` output, split at NUL, failing closed.
+
+    The output is pairs of a `:<modes> <oids> <status>` line and a path, each ended by NUL,
+    so only the final token may be empty. Anything else (an empty or unpaired token, a line
+    that isn't five fields) means a truncated or unexpected stream, and a revert planned
+    from it could miss a path, so it raises rather than returning what parsed.
+    """
+    if tokens and tokens[-1] == "":
+        tokens = tokens[:-1]
+    if len(tokens) % 2:
+        raise _malformed("a diff-tree line has no path")
+    changes: list[RawChange] = []
+    for i in range(0, len(tokens), 2):
+        meta = tokens[i].lstrip(":").split(" ")
+        if len(meta) != 5 or not tokens[i].startswith(":"):
+            raise _malformed("a diff-tree line is not five fields")
+        if not tokens[i + 1]:
+            raise _malformed("a diff-tree path is empty")
+        old_oid, new_oid = (None if _ZEROS.fullmatch(o) else o for o in meta[2:4])
+        changes.append(RawChange(tokens[i + 1], meta[0], meta[1], old_oid, new_oid))
+    return changes
+
+
 class Repo:
     """The working clone at `path`."""
 
@@ -339,16 +363,7 @@ class Repo:
         rev = self._hex(rev)
         out = self.git("diff-tree", "-r", "-z", "--no-renames", f"{rev}^", rev)
         tokens = out.decode("utf-8", "surrogateescape").split("\0")
-        changes: list[RawChange] = []
-        i = 0
-        while i + 1 < len(tokens) and tokens[i]:
-            meta = tokens[i].lstrip(":").split(" ")
-            if len(meta) != 5:
-                raise _malformed("a diff-tree line is not five fields")
-            old_oid, new_oid = (None if _ZEROS.fullmatch(o) else o for o in meta[2:4])
-            changes.append(RawChange(tokens[i + 1], meta[0], meta[1], old_oid, new_oid))
-            i += 2
-        return changes
+        return _parse_diff_tree(tokens)
 
     def paths_touched_since(
         self, rev: str, paths: Sequence[str], head: str

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from obsidian_git_mcp.errors import VaultError
+from obsidian_git_mcp.git import GitError, _parse_diff_tree
 from obsidian_git_mcp.server import offered_tools
 from obsidian_git_mcp.service import VaultService
 from tests.conftest import (
@@ -428,7 +429,7 @@ def test_a_refused_dry_run_fails_the_same_way_and_leaves_the_clone_alone(
     untouched(service, remote, tip)
 
 
-# @spec VAULT-REVERT-001 (as amended 2026-12-14, homelab-batch#407)
+# @spec VAULT-REVERT-001
 def test_a_commit_that_changed_a_mode_is_refused(service: VaultService, remote: Remote) -> None:
     git(remote.mac, "pull", "-q", "--rebase")
     git(remote.mac, "update-index", "--chmod=+x", "ideas/Beta.md")
@@ -537,7 +538,7 @@ def test_a_restore_into_a_folder_now_spelled_differently_is_refused(
 def test_create_and_move_still_refuse_a_taken_destination(
     service: VaultService, remote: Remote
 ) -> None:
-    """`_destination`'s `freed` is empty for them, so nothing they refused is now allowed."""
+    """The revert's free-path check is its own, so their shared guard has no exception."""
     tip = remote.head()
     beta = rev(service, "ideas/Beta.md")
     cases: list[tuple[Any, tuple[Any, ...], str | None]] = [
@@ -690,3 +691,32 @@ def test_no_log_line_holds_note_text_or_a_guard_pattern(
 def test_only_a_write_mode_caller_is_offered_revert_change(settings: Settings) -> None:
     assert "revert_change" in offered_tools("write", settings)
     assert "revert_change" not in offered_tools("read", settings)
+
+
+_META = ":100644 100644 " + "a" * 40 + " " + "b" * 40 + " M"
+
+
+# @spec VAULT-REVERT-001, VAULT-TOOL-016
+@pytest.mark.parametrize(
+    "out",
+    [
+        f"{_META}\0ideas/Beta.md\0{_META}\0",  # unpaired: a line with no path
+        f"{_META}\0\0{_META}\0notes/Gamma.md\0",  # an empty path mid-stream
+        f"{_META}\0ideas/Beta.md\0\0notes/Gamma.md\0",  # an empty line mid-stream
+        "100644 100644 x y M\0ideas/Beta.md\0",  # not a diff-tree line
+        ":100644 " + "a" * 40 + " M\0ideas/Beta.md\0",  # four fields
+    ],
+)
+def test_a_truncated_diff_tree_fails_closed(out: str) -> None:
+    """A revert planned from part of a commit's paths could miss one, so parsing refuses."""
+    with pytest.raises(GitError):
+        _parse_diff_tree(out.split("\0"))
+
+
+def test_diff_tree_parsing_reads_every_pair() -> None:
+    out = f"{_META}\0ideas/Beta.md\0{_META}\0notes/Gamma.md\0"
+
+    changes = _parse_diff_tree(out.split("\0"))
+
+    assert [c.path for c in changes] == ["ideas/Beta.md", "notes/Gamma.md"]
+    assert _parse_diff_tree([""]) == []  # empty output
