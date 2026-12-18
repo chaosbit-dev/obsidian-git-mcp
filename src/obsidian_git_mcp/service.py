@@ -19,7 +19,15 @@ from typing import TYPE_CHECKING, Any
 
 from obsidian_git_mcp import frontmatter, links, refusal_lists, sections
 from obsidian_git_mcp.errors import StartupError, VaultError
-from obsidian_git_mcp.git import CALLER_TRAILER, GitError, LogEntry, Repo, TreeEntry, run
+from obsidian_git_mcp.git import (
+    CALLER_TRAILER,
+    GitError,
+    LogEntry,
+    RawChange,
+    Repo,
+    TreeEntry,
+    run,
+)
 from obsidian_git_mcp.names import (
     Index,
     check_linkable,
@@ -64,7 +72,12 @@ _VERBS = {
     "move_note": "move",
     "delete_note": "delete",
     "archive_note": "archive",
+    "revert_change": "revert",
 }
+_REVERT_ID = re.compile(r"[0-9a-f]{4,40}")
+# A revert restores note text only, so it refuses a commit that touched a symbolic link or a
+# submodule, or changed a file's mode. Both note modes (`TreeEntry.is_file`) are revertable.
+_UNREVERTABLE_MODES = frozenset({"120000", "160000"})
 
 
 def _text(data: bytes) -> str:
@@ -146,6 +159,8 @@ class Plan:
     source: str | None = None  # the note moved away from, for move/delete/archive
     also_changed: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
+    reverted: str | None = None  # the commit a revert undoes; such a plan has no target note
+    modes: dict[str, str] = field(default_factory=dict)  # vault path -> mode for a new path
 
 
 class VaultService:
@@ -528,8 +543,6 @@ class VaultService:
         folder: str | None,
     ) -> list[dict[str, Any]]:
         """The history entries of the commits that changed a visible note, newest first."""
-        prefix = self._prefix()
-        trash = self.settings.trash_folder.strip("/")
         folder = (folder or "").strip("/")
         floor = None
         if since is not None:
@@ -544,13 +557,8 @@ class VaultService:
             paths: list[str] = []
             stat: dict[str, dict[str, int | None]] = {}
             for change in entry.changes:
-                if not change.path.startswith(prefix):
-                    continue
-                path = change.path[len(prefix) :]
-                if not is_note_path(path) or not under(path, folder):
-                    continue
-                # The trash is shown even when it is a dot-directory (VAULT-HIST-003).
-                if is_hidden(path) and not (trash and under(path, trash)):
+                path = self._shown(change.path)
+                if path is None or not under(path, folder):
                     continue
                 paths.append(_clean(path))
                 stat[_clean(path)] = {"added": change.added, "deleted": change.deleted}
@@ -570,6 +578,24 @@ class VaultService:
                 }
             )
         return found
+
+    # @spec VAULT-HIST-003
+    def _shown(self, repo_path: str) -> str | None:
+        """The vault path of `repo_path` if history shows it, else None.
+
+        Shown: `.md` paths inside the vault subdirectory and outside dot-directories, and paths
+        in the trash even when it is a dot-directory. `revert_change` uses the same rule.
+        """
+        prefix = self._prefix()
+        if not repo_path.startswith(prefix):
+            return None
+        path = repo_path[len(prefix) :]
+        if not is_note_path(path):
+            return None
+        trash = self.settings.trash_folder.strip("/")
+        if is_hidden(path) and not (trash and under(path, trash)):
+            return None
+        return path
 
     def _history_result(
         self, entries: list[dict[str, Any]], limit: int, page: int, head: str
@@ -869,6 +895,156 @@ class VaultService:
 
         return self._change(caller, "archive_note", check, plan, dry_run=dry_run)
 
+    # @spec VAULT-TOOL-016, VAULT-REVERT-001, VAULT-REVERT-002, VAULT-REVERT-003
+    # @spec VAULT-REVERT-004, VAULT-TOOL-012, VAULT-DRY-002, VAULT-ID-002
+    def revert_change(self, caller: Identity, commit: str, dry_run: bool = False) -> Result:
+        """Undo one commit this server made, in one new commit.
+
+        Returns `{"commit", "reverted", "changed", "paths"}`: no `path` and no `revision`,
+        since there is no target note.
+        """
+        wanted = commit.strip().lower()
+
+        def check() -> None:
+            if not _REVERT_ID.fullmatch(wanted):
+                raise VaultError("not_found", {"reason": "commit is not a 4-40 character hex id"})
+
+        def plan(snap: Snapshot, lists: refusal_lists.Lists) -> Plan:
+            found = [c for c in self.repo.commit_candidates(wanted) if self._on_branch(c, snap)]
+            if not found:
+                raise VaultError("not_found", {"reason": "no commit on the branch matches"})
+            if len(found) > 1:
+                raise VaultError("ambiguous", {"candidates": sorted(found)})
+            info = self.repo.commit_info(found[0])
+            if (
+                len(info.parents) != 1
+                or _VERB_SUBJECT.match(info.subject) is None
+                or info.trailer_caller is None
+            ):
+                raise VaultError(
+                    "confinement", {"reason": "the commit is not one this server made"}
+                )
+            changes = self.repo.changed_paths(info.commit)
+            vault_paths: list[str] = []
+            for change in changes:
+                path = self._shown(change.path)  # VAULT-HIST-003, as history shows paths
+                if (
+                    path is None
+                    or any(
+                        mode in _UNREVERTABLE_MODES
+                        for mode, oid in (
+                            (change.old_mode, change.old_oid),
+                            (change.new_mode, change.new_oid),
+                        )
+                        if oid is not None
+                    )
+                    or (
+                        change.old_oid is not None
+                        and change.new_oid is not None
+                        and change.old_mode != change.new_mode
+                    )
+                ):
+                    raise VaultError(
+                        "confinement",
+                        {"reason": "the commit changed a path a revert may not touch"},
+                    )
+                vault_paths.append(path)
+            if not vault_paths:
+                raise VaultError("confinement", {"reason": "the commit changed no note"})
+            self._check_restored(snap, vault_paths, changes)
+            later = self.repo.paths_touched_since(
+                info.commit, [snap.repo_path(p) for p in vault_paths], snap.commit
+            )
+            if later:
+                raise VaultError(
+                    "stale_revision",
+                    {
+                        "reverted": info.commit,
+                        "later_commits": [c for c, _ in later],
+                        "paths": sorted(
+                            {_clean(p[len(snap.prefix) :]) for _, paths in later for p in paths}
+                        ),
+                    },
+                )
+            for path in vault_paths:
+                if lists.pinned(path):
+                    raise VaultError("refused_pinned", {"note": path})
+            blobs = self.repo.blobs(c.old_oid for c in changes if c.old_oid is not None)
+            files: dict[str, str | None] = {
+                path: _text(blobs[c.old_oid]) if c.old_oid is not None else None
+                for path, c in zip(vault_paths, changes, strict=True)
+            }
+            modes = {
+                path: c.old_mode
+                for path, c in zip(vault_paths, changes, strict=True)
+                if c.old_oid is not None and c.old_mode is not None
+            }
+            return Plan("revert_change", "", files, reverted=info.commit, modes=modes)
+
+        return self._change(caller, "revert_change", check, plan, dry_run=dry_run)
+
+    # @spec VAULT-REVERT-003, VAULT-NAME-006, VAULT-WRITE-007, VAULT-TOOL-016
+    def _check_restored(
+        self, snap: Snapshot, vault_paths: list[str], changes: list[RawChange]
+    ) -> None:
+        """A path a revert brings back must be free, as a created note's would be.
+
+        VAULT-REVERT-003 runs a created note's resolution on each file a revert writes: it may
+        not pass through a symbolic link (VAULT-WRITE-007) or be equivalent to an existing
+        note (VAULT-NAME-006). Writing a path whose parent is now a file, or where a folder now
+        is, would drop that entry from the tree, so the revert would change a path the reverted
+        commit never changed (VAULT-TOOL-016). A path the same revert deletes counts as free,
+        so reverting a case-only move works. This mirrors `_destination` rather than calling
+        it, so the guard create_note and move_note share keeps no exception for this caller.
+        """
+        freed = frozenset(
+            path for path, c in zip(vault_paths, changes, strict=True) if c.old_oid is None
+        )
+        for path, change in zip(vault_paths, changes, strict=True):
+            if change.old_oid is None or path in snap.entries:
+                continue
+            if snap.symlink_on(path) is not None:
+                raise VaultError(
+                    "confinement", {"path": path, "reason": "passes through a symbolic link"}
+                )
+            if key(path) in snap.dirs:
+                raise VaultError(
+                    "confinement",
+                    {"path": path, "reason": "a folder now exists at this path"},
+                )
+            parts = path.split("/")
+            for i in range(1, len(parts)):
+                existing = snap.by_key.get(key("/".join(parts[:i])))
+                if existing is not None and existing not in freed:
+                    raise VaultError(
+                        "confinement",
+                        {"path": path, "reason": f"{existing} is a file, not a folder"},
+                    )
+            folder = _respell(snap, "/".join(parts[:-1]))
+            dest = f"{folder}/{parts[-1]}" if folder else parts[-1]
+            if dest != path:
+                raise VaultError(
+                    "confinement",
+                    {
+                        "path": path,
+                        "existing": dest,
+                        "reason": "an equivalent folder is now spelled differently",
+                    },
+                )
+            clash = snap.by_key.get(key(path))
+            if clash is not None and clash not in freed:
+                raise VaultError(
+                    "confinement",
+                    {
+                        "path": path,
+                        "existing": clash,
+                        "reason": "a note exists at an equivalent path",
+                    },
+                )
+
+    def _on_branch(self, commit: str, snap: Snapshot) -> bool:
+        return self.repo.is_ancestor(commit, snap.commit)
+
     # write helpers -----------------------------------------------------------
     def _check_arg(self, note: str) -> None:
         """A note argument naming a path must be a confined one (VAULT-WRITE-007)."""
@@ -914,7 +1090,13 @@ class VaultService:
         return resolve_or_fail(snap.index, note)
 
     # @spec VAULT-NAME-006, VAULT-WRITE-007
-    def _destination(self, snap: Snapshot, path: str, *, moving: str | None = None) -> str:
+    def _destination(
+        self,
+        snap: Snapshot,
+        path: str,
+        *,
+        moving: str | None = None,
+    ) -> str:
         """Where a created or moved note will live, spelled with existing folders' case."""
         if snap.symlink_on(path) is not None:
             raise VaultError(
@@ -1006,6 +1188,11 @@ class VaultService:
         """`vault: <verb> <paths>`, then the other notes changed (VAULT-WRITE-001)."""
         verb = _VERBS[plan.tool]
         pre = self._prefix()
+        if plan.reverted is not None:
+            lines = [f"vault: {verb} {plan.reverted[:7]}", "", "Paths restored:"]
+            lines += [f"- {pre}{p}" for p in sorted(plan.files)]
+            lines.append("")
+            return "\n".join(lines)
         if plan.source is not None and plan.source != plan.target:
             head = f"vault: {verb} {pre}{plan.source} -> {pre}{plan.target}"
         else:
@@ -1167,7 +1354,10 @@ class VaultService:
                 continue
             oid = self.repo.hash_blob(_bytes(new))
             oids[path] = oid
-            mode = snap.entries[path].mode if path in snap.entries else moved_mode
+            if path in snap.entries:
+                mode = snap.entries[path].mode
+            else:
+                mode = plan.modes.get(path, moved_mode)
             changes[repo_path] = (mode, oid)
         tree = self.repo.write_tree(snap.commit, changes)
         commit = self.repo.commit_tree(
@@ -1201,6 +1391,21 @@ class VaultService:
     def _dry_outcome(self, snap: Snapshot, plan: Plan) -> _Outcome:
         """What a real call would do, as diffs; nothing is written, the clone is reset."""
         changed = self._changed(snap, plan)
+        if plan.reverted is not None:
+            revert: Result = {
+                "dry_run": True,
+                "changed": changed,
+                "reverted": plan.reverted,
+                "answered_from": snap.commit,
+                "also_changed": [],
+                "files": self._dry_files(snap, plan) if changed else [],
+                "verdict": {"guard": "ok", "size": "ok"},
+            }
+            if not changed:
+                revert["note"] = "nothing would change, so no commit was made"
+            self._reset_quietly()
+            paths = list(plan.files) if changed else []
+            return revert, paths, len(paths), None
         revision: str | None = None
         noted = plan.source if plan.source is not None else plan.target
         if noted in snap.entries:
@@ -1265,6 +1470,32 @@ class VaultService:
             out.append(entry)
         return out
 
+    def _revert_outcome(
+        self, snap: Snapshot, plan: Plan, caller: Identity, message: str
+    ) -> _Outcome | None:
+        """A real revert: its result, or None when the branch moved and the call runs again."""
+        if not self._changed(snap, plan):
+            unchanged: Result = {
+                "changed": False,
+                "reverted": plan.reverted,
+                "paths": [],
+                "answered_from": snap.commit,
+                "note": "nothing would change, so no commit was made",
+            }
+            return unchanged, [], 0, None
+        commit, _ = self._commit(snap, plan, caller, message)
+        if not self._push(commit):
+            return None
+        paths = list(plan.files)
+        result: Result = {
+            "commit": commit,
+            "reverted": plan.reverted,
+            "changed": True,
+            "paths": [_clean(p) for p in paths],
+            "answered_from": snap.commit,
+        }
+        return result, paths, len(paths), commit
+
     # @spec VAULT-CLONE-003, VAULT-ID-003, VAULT-ID-005, VAULT-REFUSE-001, VAULT-REFUSE-009
     # @spec VAULT-WRITE-001, VAULT-WRITE-002, VAULT-WRITE-004, VAULT-WRITE-005, VAULT-WRITE-006
     # @spec VAULT-TOOL-012, VAULT-ERR-001, VAULT-ERR-002, VAULT-ERR-004
@@ -1296,6 +1527,11 @@ class VaultService:
                         self._finish_checks(snap, plan, lists, message)
                         if dry_run:
                             return self._dry_outcome(snap, plan)
+                        if plan.reverted is not None:
+                            done = self._revert_outcome(snap, plan, caller, message)
+                            if done is not None:
+                                return done
+                            continue
                         if not self._changed(snap, plan):
                             unchanged: Result = {
                                 "path": _clean(plan.target),
