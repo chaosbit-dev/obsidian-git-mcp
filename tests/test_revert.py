@@ -422,6 +422,25 @@ def test_a_merge_changing_one_side_of_a_move_is_stale(
 
 
 # @spec VAULT-REVERT-002
+def test_a_merge_changing_the_destination_of_a_move_is_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    moved = str(
+        service.move_note(OWNER, "ideas/Beta.md", rev(service, "ideas/Beta.md"), "ideas/B2.md")[
+            "commit"
+        ]
+    )
+    merge = merge_side(remote, base, {"Deep.md": "# Side\n"}, {"ideas/B2.md": "# Other\n"})
+
+    error = fails(service, moved, "stale_revision")
+
+    assert error.detail["later_commits"] == [merge]
+    assert "ideas/B2.md" in error.detail["paths"]
+    assert remote.head() == merge
+
+
+# @spec VAULT-REVERT-002
 def test_an_untouched_path_reverts(service: VaultService, remote: Remote) -> None:
     commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
     remote.mac_commit({"Deep.md": "# Elsewhere\n"})
