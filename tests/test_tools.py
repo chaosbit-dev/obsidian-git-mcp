@@ -534,6 +534,7 @@ async def test_archive_note_is_registered_when_an_archive_folder_is_configured(
     _, tools = await mcp_session_facts(settings, service, access_keys)
 
     assert tools == {*READ_TOOLS, *WRITE_TOOLS, ARCHIVE_TOOL}
+    assert "revert_change" in tools and "revert_change" in WRITE_TOOLS  # @spec VAULT-TOOL-016
 
 
 # @spec VAULT-TOOL-009
