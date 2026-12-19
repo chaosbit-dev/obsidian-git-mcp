@@ -957,18 +957,18 @@ class VaultService:
             # A merge that kept one parent's text of a path is invisible to the log above, and a
             # path reset to a text from before the commit's parent is no later commit at all.
             # So a path is also stale when its text at the tip is not the one the commit left.
-            now = self.repo.path_blobs(snap.commit, repo_paths)
-            drifted = [
-                rp for rp, c in zip(repo_paths, changes, strict=True) if now[rp] != c.new_oid
-            ]
+            left = {c.path: c.new_oid for c in changes}
+            now = self.repo.path_blobs(snap.commit, list(left))
+            drifted = [path for path, oid in left.items() if now[path] != oid]
             stale_paths = {p for _, paths in later for p in paths} | set(drifted)
             if stale_paths:
                 merges = (
                     self.repo.merges_touching(info.commit, snap.commit, drifted) if drifted else []
                 )
                 ids = {c for c, _ in later} | {c for c, _ in merges}
-                if not ids:
-                    ids = {snap.commit}
+                named = {p for _, paths in [*later, *merges] for p in paths}
+                if any(path not in named for path in drifted):
+                    ids.add(snap.commit)  # no commit names it: the tip
                 ordered = self.repo.newest_first(info.commit, snap.commit, ids)
                 raise VaultError(
                     "stale_revision",

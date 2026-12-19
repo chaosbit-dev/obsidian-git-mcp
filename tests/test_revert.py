@@ -722,7 +722,7 @@ def test_a_case_only_move_can_be_reverted(service: VaultService, remote: Remote)
     assert "notes/gamma.md" not in remote.files()
 
 
-# @spec VAULT-WRITE-002
+# @spec VAULT-WRITE-002, VAULT-REVERT-002
 def test_a_revert_that_would_change_nothing_makes_no_commit(
     service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
 ) -> None:
