@@ -952,18 +952,37 @@ class VaultService:
             if not vault_paths:
                 raise VaultError("confinement", {"reason": "the commit changed no note"})
             self._check_restored(snap, vault_paths, changes)
-            later = self.repo.paths_touched_since(
-                info.commit, [snap.repo_path(p) for p in vault_paths], snap.commit
-            )
-            if later:
+            # The loop above adds one entry per change or refuses, so these are all of `changes`.
+            repo_paths = [snap.repo_path(p) for p in vault_paths]
+            later = self.repo.paths_touched_since(info.commit, repo_paths, snap.commit)
+            # The log lists a merge that left a path as neither parent had it, but no path for
+            # it. It counts all the same, by what it changed against its first parent.
+            if any(not paths for _, paths in later):
+                merged = dict(self.repo.merges_touching(info.commit, snap.commit, repo_paths))
+                later = [(c, paths or merged.get(c) or repo_paths) for c, paths in later]
+            # A merge that kept one parent's text of a path is invisible to the log above, and a
+            # path reset to a text from before the commit's parent is no later commit at all.
+            # So a path is also stale when its text at the tip is not the one the commit left.
+            # `new_oid` is a full id, or None where the commit left no file, as in `path_blobs`.
+            left = {c.path: c.new_oid for c in changes}
+            now = self.repo.path_blobs(snap.commit, list(left))
+            drifted = [path for path, oid in left.items() if now[path] != oid]
+            stale_paths = {p for _, paths in later for p in paths} | set(drifted)
+            if stale_paths:
+                merges = (
+                    self.repo.merges_touching(info.commit, snap.commit, drifted) if drifted else []
+                )
+                ids = {c for c, _ in later} | {c for c, _ in merges}
+                named = {p for _, paths in [*later, *merges] for p in paths}
+                if any(path not in named for path in drifted):
+                    ids.add(snap.commit)  # no commit names it: the tip
+                ordered = self.repo.newest_first(info.commit, snap.commit, ids)
                 raise VaultError(
                     "stale_revision",
                     {
                         "reverted": info.commit,
-                        "later_commits": [c for c, _ in later],
-                        "paths": sorted(
-                            {_clean(p[len(snap.prefix) :]) for _, paths in later for p in paths}
-                        ),
+                        "later_commits": ordered or [snap.commit],
+                        "paths": sorted({_clean(p[len(snap.prefix) :]) for p in stale_paths}),
                     },
                 )
             for path in vault_paths:

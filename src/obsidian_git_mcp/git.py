@@ -390,6 +390,60 @@ class Repo:
             found.append((commit.strip(), [n for n in names if n]))
         return found
 
+    def newest_first(self, rev: str, head: str, commits: Iterable[str]) -> list[str]:
+        """`commits`, which lie in `rev..head`, in the order `git log` lists that range."""
+        wanted = set(commits)
+        out = self.text("rev-list", f"{self._hex(rev)}..{self._hex(head)}")
+        return [c for c in out.splitlines() if c in wanted]
+
+    def path_blobs(self, rev: str, paths: Sequence[str]) -> dict[str, str | None]:
+        """Each of `paths`' blob id at commit `rev` (4-40 hex), None where it is absent."""
+        rev = self._hex(rev)
+        found: dict[str, str | None] = dict.fromkeys(paths)
+        if not paths:
+            return found
+        out = self.git("--literal-pathspecs", "ls-tree", "-z", "--full-tree", rev, "--", *paths)
+        for raw in out.split(b"\0"):
+            if not raw:
+                continue
+            meta, _, path = raw.partition(b"\t")
+            _, kind, oid = meta.decode().split(" ")
+            name = path.decode("utf-8", "surrogateescape")
+            if kind == "blob" and name in found:
+                found[name] = oid
+        return found
+
+    def merges_touching(
+        self, rev: str, head: str, paths: Sequence[str]
+    ) -> list[tuple[str, list[str]]]:
+        """Merges in `rev..head`, newest first, whose diff against their first parent lists any
+        of `paths`, each with those paths. A merge that left every path as its first parent
+        had it lists none and is left out."""
+        span = f"{self._hex(rev)}..{self._hex(head)}"
+        out = self.git(
+            "--literal-pathspecs",
+            "log",
+            "--merges",
+            "--full-history",
+            "--diff-merges=first-parent",
+            "--format=%x01%H",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            span,
+            "--",
+            *paths,
+        )
+        found: list[tuple[str, list[str]]] = []
+        for chunk in out.decode("utf-8", "surrogateescape").split("\x01"):
+            if not chunk:
+                continue
+            commit, _, rest = chunk.partition("\0")
+            names = [n for n in (n.strip("\n") for n in rest.split("\0")) if n]
+            if names:
+                found.append((commit.strip(), names))
+        return found
+
     # writing ---------------------------------------------------------------------------------
     def hash_blob(self, data: bytes) -> str:
         return self.git("hash-object", "-w", "--stdin", stdin=data).decode().strip()

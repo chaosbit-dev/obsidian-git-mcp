@@ -303,6 +303,192 @@ def test_a_later_commit_on_either_side_of_a_move_is_stale(
     assert "ideas/Beta.md" in error.detail["paths"]
 
 
+def merge_side(remote: Remote, base: str, side: dict[str, str], resolved: dict[str, str]) -> str:
+    """A merge on the Mac of a side branch forked at `base`; `resolved` sets the merged paths."""
+    mac = remote.mac
+    git(mac, "pull", "--rebase", "-q")
+    git(mac, "checkout", "-q", "-b", "side", base)
+    for path, text in side.items():
+        (mac / path).write_text(text)
+        git(mac, "add", path)
+    git(mac, "commit", "-q", "-m", "side")
+    git(mac, "checkout", "-q", remote.branch)
+    git(mac, "merge", "-q", "-s", "ours", "--no-ff", "--no-commit", "side")
+    for path, text in {**side, **resolved}.items():
+        (mac / path).write_text(text)
+        git(mac, "add", path)
+    git(mac, "commit", "-q", "-m", "merge side")
+    git(mac, "push", "-q", "origin", remote.branch)
+    return remote.head()
+
+
+def seed_commit(remote: Remote) -> str:
+    return git(remote.bare, "rev-list", "--max-parents=0", remote.branch).strip()
+
+
+# @spec VAULT-REVERT-002
+def test_a_merge_that_kept_the_pre_commit_text_is_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    merge = merge_side(
+        remote, base, {"Deep.md": "# Side\n"}, {"ideas/Beta.md": SEED["ideas/Beta.md"]}
+    )
+
+    error = fails(service, commit, "stale_revision")
+
+    assert error.detail["later_commits"] == [merge]
+    assert error.detail["paths"] == ["ideas/Beta.md"]
+    assert remote.head() == merge
+
+
+# @spec VAULT-REVERT-002
+def test_the_merge_is_named_and_not_an_unrelated_commit_on_top_of_it(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    merge = merge_side(
+        remote, base, {"Deep.md": "# Side\n"}, {"ideas/Beta.md": SEED["ideas/Beta.md"]}
+    )
+    tip = remote.mac_commit({"Deep.md": "# On top\n"})
+
+    error = fails(service, commit, "stale_revision")
+
+    assert error.detail["later_commits"] == [merge]
+    assert error.detail["paths"] == ["ideas/Beta.md"]
+    assert remote.head() == tip
+
+
+# @spec VAULT-REVERT-002
+def test_a_merge_that_kept_an_older_text_does_not_lose_the_hand_edit(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    remote.mac_commit({"ideas/Beta.md": "# Beta\n\nBy hand.\n"})
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    merge = merge_side(
+        remote, base, {"Deep.md": "# Side\n"}, {"ideas/Beta.md": SEED["ideas/Beta.md"]}
+    )
+
+    error = fails(service, commit, "stale_revision")
+
+    assert error.detail["later_commits"] == [merge]
+    assert remote.head() == merge
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+    assert "By hand" not in (remote.show("ideas/Beta.md") or "")
+
+
+# @spec VAULT-REVERT-002
+def test_an_ordinary_merge_of_an_old_branch_is_not_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    merge_side(remote, base, {"Deep.md": "# Side\n"}, {})
+
+    service.revert_change(OWNER, commit)
+
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+
+
+# @spec VAULT-REVERT-002
+def test_a_merge_conflict_resolved_to_the_commits_text_is_not_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    text = "# Beta\n\nChanged.\n"
+    commit = edit(service, "ideas/Beta.md", text)
+    merge_side(remote, base, {"ideas/Beta.md": "# Beta\n\nSide.\n"}, {"ideas/Beta.md": text})
+
+    service.revert_change(OWNER, commit)
+
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+
+
+# @spec VAULT-REVERT-002
+def test_a_change_back_to_the_commits_text_is_still_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    text = "# Beta\n\nChanged.\n"
+    commit = edit(service, "ideas/Beta.md", text)
+    middle = remote.mac_commit({"ideas/Beta.md": "# Beta\n\nElsewhere.\n"})
+    last = remote.mac_commit({"ideas/Beta.md": text})
+
+    error = fails(service, commit, "stale_revision")
+
+    assert error.detail["later_commits"] == [last, middle]
+
+
+# @spec VAULT-REVERT-002
+def test_a_merge_edit_changed_back_by_a_merge_is_still_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    text = "# Beta\n\nChanged.\n"
+    commit = edit(service, "ideas/Beta.md", text)
+    edited = merge_side(
+        remote, base, {"Deep.md": "# Side\n"}, {"ideas/Beta.md": "# Beta\n\nIn the merge.\n"}
+    )
+    git(remote.mac, "branch", "-q", "-D", "side")
+    restored = merge_side(remote, base, {"Deep.md": "# Again\n"}, {"ideas/Beta.md": text})
+
+    error = fails(service, commit, "stale_revision")
+
+    assert error.detail["later_commits"] == [restored, edited]
+    assert error.detail["paths"] == ["ideas/Beta.md"]
+    assert remote.head() == restored
+
+
+# @spec VAULT-REVERT-002
+def test_a_merge_changing_one_side_of_a_move_is_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    moved = str(
+        service.move_note(OWNER, "ideas/Beta.md", rev(service, "ideas/Beta.md"), "ideas/B2.md")[
+            "commit"
+        ]
+    )
+    merge = merge_side(remote, base, {"Deep.md": "# Side\n"}, {"ideas/Beta.md": "# Beta\n"})
+
+    error = fails(service, moved, "stale_revision")
+
+    assert error.detail["later_commits"] == [merge]
+    assert "ideas/Beta.md" in error.detail["paths"]
+
+
+# @spec VAULT-REVERT-002
+def test_a_merge_changing_the_destination_of_a_move_is_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    moved = str(
+        service.move_note(OWNER, "ideas/Beta.md", rev(service, "ideas/Beta.md"), "ideas/B2.md")[
+            "commit"
+        ]
+    )
+    merge = merge_side(remote, base, {"Deep.md": "# Side\n"}, {"ideas/B2.md": "# Other\n"})
+
+    error = fails(service, moved, "stale_revision")
+
+    assert error.detail["later_commits"] == [merge]
+    assert "ideas/B2.md" in error.detail["paths"]
+    assert remote.head() == merge
+
+
+# @spec VAULT-REVERT-002
+def test_an_untouched_path_reverts(service: VaultService, remote: Remote) -> None:
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    remote.mac_commit({"Deep.md": "# Elsewhere\n"})
+
+    result = service.revert_change(OWNER, commit)
+
+    assert result["changed"] is True
+    assert remote.show("ideas/Beta.md") == SEED["ideas/Beta.md"]
+
+
 # @spec VAULT-REVERT-003, VAULT-REFUSE-006, VAULT-REFUSE-007
 def test_a_revert_that_re_adds_guarded_text_is_refused_with_lines_only(
     service: VaultService, remote: Remote, caplog: pytest.LogCaptureFixture
@@ -574,7 +760,7 @@ def test_a_case_only_move_can_be_reverted(service: VaultService, remote: Remote)
     assert "notes/gamma.md" not in remote.files()
 
 
-# @spec VAULT-WRITE-002
+# @spec VAULT-WRITE-002, VAULT-REVERT-002
 def test_a_revert_that_would_change_nothing_makes_no_commit(
     service: VaultService, remote: Remote, monkeypatch: pytest.MonkeyPatch
 ) -> None:
