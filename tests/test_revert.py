@@ -404,6 +404,26 @@ def test_a_change_back_to_the_commits_text_is_still_stale(
 
 
 # @spec VAULT-REVERT-002
+def test_a_merge_edit_changed_back_by_a_merge_is_still_stale(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    text = "# Beta\n\nChanged.\n"
+    commit = edit(service, "ideas/Beta.md", text)
+    edited = merge_side(
+        remote, base, {"Deep.md": "# Side\n"}, {"ideas/Beta.md": "# Beta\n\nIn the merge.\n"}
+    )
+    git(remote.mac, "branch", "-q", "-D", "side")
+    restored = merge_side(remote, base, {"Deep.md": "# Again\n"}, {"ideas/Beta.md": text})
+
+    error = fails(service, commit, "stale_revision")
+
+    assert error.detail["later_commits"] == [restored, edited]
+    assert error.detail["paths"] == ["ideas/Beta.md"]
+    assert remote.head() == restored
+
+
+# @spec VAULT-REVERT-002
 def test_a_merge_changing_one_side_of_a_move_is_stale(
     service: VaultService, remote: Remote
 ) -> None:

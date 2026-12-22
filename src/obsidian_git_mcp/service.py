@@ -954,6 +954,11 @@ class VaultService:
             self._check_restored(snap, vault_paths, changes)
             repo_paths = [snap.repo_path(p) for p in vault_paths]
             later = self.repo.paths_touched_since(info.commit, repo_paths, snap.commit)
+            # The log lists a merge that left a path as neither parent had it, but no path for
+            # it. It counts all the same, by what it changed against its first parent.
+            if any(not paths for _, paths in later):
+                merged = dict(self.repo.merges_touching(info.commit, snap.commit, repo_paths))
+                later = [(c, paths or merged.get(c) or repo_paths) for c, paths in later]
             # A merge that kept one parent's text of a path is invisible to the log above, and a
             # path reset to a text from before the commit's parent is no later commit at all.
             # So a path is also stale when its text at the tip is not the one the commit left.
