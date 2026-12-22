@@ -344,6 +344,24 @@ def test_a_merge_that_kept_the_pre_commit_text_is_stale(
 
 
 # @spec VAULT-REVERT-002
+def test_the_merge_is_named_and_not_an_unrelated_commit_on_top_of_it(
+    service: VaultService, remote: Remote
+) -> None:
+    base = seed_commit(remote)
+    commit = edit(service, "ideas/Beta.md", "# Beta\n\nChanged.\n")
+    merge = merge_side(
+        remote, base, {"Deep.md": "# Side\n"}, {"ideas/Beta.md": SEED["ideas/Beta.md"]}
+    )
+    tip = remote.mac_commit({"Deep.md": "# On top\n"})
+
+    error = fails(service, commit, "stale_revision")
+
+    assert error.detail["later_commits"] == [merge]
+    assert error.detail["paths"] == ["ideas/Beta.md"]
+    assert remote.head() == tip
+
+
+# @spec VAULT-REVERT-002
 def test_a_merge_that_kept_an_older_text_does_not_lose_the_hand_edit(
     service: VaultService, remote: Remote
 ) -> None:

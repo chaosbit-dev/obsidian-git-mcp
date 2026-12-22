@@ -952,6 +952,7 @@ class VaultService:
             if not vault_paths:
                 raise VaultError("confinement", {"reason": "the commit changed no note"})
             self._check_restored(snap, vault_paths, changes)
+            # The loop above adds one entry per change or refuses, so these are all of `changes`.
             repo_paths = [snap.repo_path(p) for p in vault_paths]
             later = self.repo.paths_touched_since(info.commit, repo_paths, snap.commit)
             # The log lists a merge that left a path as neither parent had it, but no path for
@@ -962,6 +963,7 @@ class VaultService:
             # A merge that kept one parent's text of a path is invisible to the log above, and a
             # path reset to a text from before the commit's parent is no later commit at all.
             # So a path is also stale when its text at the tip is not the one the commit left.
+            # `new_oid` is a full id, or None where the commit left no file, as in `path_blobs`.
             left = {c.path: c.new_oid for c in changes}
             now = self.repo.path_blobs(snap.commit, list(left))
             drifted = [path for path, oid in left.items() if now[path] != oid]
